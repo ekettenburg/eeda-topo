@@ -16,6 +16,7 @@ use AutoRoute;
 use Setup;
 use Zones;
 use Hm;
+use Edit;
 
 // Topological router (built in). Plan: every layer's free copper space is triangulated (Topo); each connection gets a layer and a
 // sequence of triangle gates with consistent wire order (planar, capacity aware), negotiated with relaxed searches and rip-up.
@@ -211,7 +212,10 @@ fn init(d: Data, u: Data, opts: Data) -> Data {
     pfBase = AutoRoute.snapshot(d);
     pfFill = [];
     for zf in d.get("zones") { pfFill.add(zf.get("filled")); }
+    pfl = "";
+    if ((opts.get("latePlane") == true) and (opts.get("noPlaneFanout") != true)) { pfl = planeFanout(d, u, opts); }
     st = AutoRoute.init(d, u, opts);
+    if (pfl != "") { st.get("log").add(pfl); }
     st.set("pfFill", pfFill);
     st.set("pfBase", pfBase);
     st.set("pfU", u);
@@ -893,6 +897,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         st.set("tT0", Host.ticks());
         st.set("liveMsg", "triangulating the board and placing via sites ...");
         build(d, st);
+        if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after build: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
         st.set("tOk", []);
         i = 0;
         st.set("tBadAt", []);
@@ -1119,6 +1124,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         }
         st.set("liveMsg", J(["routing planned corridors ", st.get("tpos"), " of ", n]));
         Doc.touch(d);
+        if ((st.get("tpos") >= n) and (not empty(Sys.env("EEDA_TOPO_DBG")))) { Console.println(J(["DBG drc after detail round ", st.get("tRepair"), ": ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
         if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
             // design-rule feedback (WeaveEngine 13.2): where the geometry could not be drawn, the capacity estimate was too high; lower it there, plan those again
             nrep = 0;
@@ -1153,7 +1159,9 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
             st.set("who", "leftover-astar");
             if (AutoRoute.routeOne(d, st, c)) { st.set("routed", (st.get("routed") + 1)); }
         }
+        if (st.get("opts").get("noTidy") != true) { tidy(d, st); }
         Sync.afterBoard(d);
+        if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after leftover A*: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
         // what the A* could not add around the topological copper: rip-up and re-route on this board first, so the negotiated A* (which may
         // re-route the whole board from scratch, with many more vias) only gets what is still open after that
         if ((st.get("opts").get("noLeftRip") != true) and (AutoRoute.openRats(d, st).length() > 0)) {
@@ -1175,10 +1183,283 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         return 0.95;
     }
     p9 = AutoRoute.step(d, st, ms);
-    if (p9 >= 1.0) { if (pfNext(d, st)) { return 0.05; } }
+    if (p9 >= 1.0) {
+        if (st.get("opts").get("noTidy") != true) { tidy(d, st); Sync.afterBoard(d); }
+        if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after A* finish: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
+        if ((st.get("opts").get("noPlaneJoin") != true) and (st.get("pjDone") != true)) { st.set("pjDone", true); planeJoin(d, st); }
+        if ((st.get("opts").get("noTidy") != true) and (st.get("pjTidy") != true)) { st.set("pjTidy", true); tidy(d, st); Sync.afterBoard(d); }
+        if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after plane join: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
+        if (pfNext(d, st)) { return 0.05; }
+    }
     return p9;
 }
 
+
+// Pour pads the stitch could not join (no room for a via beside a fine-pitch pin): routed as ordinary connections to the nearest copper of
+// their net that the ratsnest names (a pad, a trace or the pour island), with the A* router, vias allowed. The pours are refilled after every
+// round, since new copper may cut them.
+fn planeJoin(d: Data, st: Data) {
+    if (empty(d.get("zones"))) { return 0; }
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    got = 0;
+    tried = 0;
+    pass = 0;
+    seen = {};
+    open0 = -1;
+    while (pass < 3) {
+        Zones.fillAll(d);
+        Sync.afterBoard(d);
+        Drc.buildObs(d, oid, tbl);
+        rr = [];
+        for r in Rats.compute(d) { if (AutoRoute.inAnyZone(d, Net.netName(d, r.get(4)))) { rr.add(r); } }
+        if (open0 < 0) { open0 = rr.length(); }
+        if (rr.length() == 0) { pass = 3; } else {
+            g = 0;
+            for r in rr {
+                c = AutoRoute.mkConn(d, tbl, r);
+                key = J([c.get("net"), "|", c.get("pa"), "|", c.get("pb")]);
+                if (not seen.has(key)) {
+                    seen.set(key, true);
+                    tried++;
+                    st.set("who", "plane-join");
+                    if (AutoRoute.routeOne(d, st, c)) { g++; Sync.afterBoard(d); }
+                }
+            }
+            got = (got + g);
+            if (g == 0) { pass = 3; }
+            pass++;
+        }
+    }
+    Zones.fillAll(d);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    left = 0;
+    for r in Rats.compute(d) { if (AutoRoute.inAnyZone(d, Net.netName(d, r.get(4)))) { left++; } }
+    st.get("log").add(J(["plane join: ", open0, " pour connections open, ", tried, " tried, ", got, " routed, ", left, " open after"]));
+    return got;
+}
+
+// Escape vias for the fine-pitch pads of pour nets that can only reach their pour through a via (the pour is on a layer the pad is not on),
+// placed before the signals are routed: once the signals fan out of a fine-pitch row there is no room left beside such a pin, and the
+// late stitch (latePlane) fails. Positions along the pad's long axis are tried first, inward (under the part) then outward, nearest first;
+// then a ring. Returns how many were placed.
+// Runs before AutoRoute.init: the board changes, and the connections (with their net indices) are worked out after it.
+fn planeFanout(d: Data, u: Data, opts: Data) -> String {
+    zs = d.get("zones");
+    if (empty(zs)) { return ""; }
+    Sync.after(d);
+    tbl = Drc.classTable(d);
+    oid = u.get("obs");
+    Drc.buildObs(d, oid, tbl);
+    Obs.build(oid, 3.0);
+    nl = d.get("layers");
+    fine = 0.5;
+    if (not empty(opts.get("pfanFine"))) { fine = opts.get("pfanFine"); }
+    placed = 0;
+    failed = 0;
+    pi = 0;
+    for p in d.get("parts") {
+        fp = Doc.libFp(d, p);
+        if ((not empty(fp.get("pads"))) and (p.get("placed") == true)) {
+            for pad in fp.get("pads") {
+                ni = Net.padNet(d, pi, pad.get("num"));
+                if (((ni >= 0) and (pad.get("type") == "smd")) and (Math.min(pad.get("w"), pad.get("h")) <= fine)) {
+                    nm = Net.netName(d, ni);
+                    pm = AutoRoute.padMask(d, pi, pad.get("num"));
+                    have = false;
+                    need = false;
+                    for z in zs {
+                        if ((z.get("net") == nm) and (z.get("keepout") != true)) {
+                            zl = Colors.layerIndex(z.get("layer"));
+                            if ((zl >= 0) and (zl < nl)) { if (Mx.andi(Mx.shr(pm, zl), 1) == 1) { have = true; } else { need = true; } }
+                        }
+                    }
+                    q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                    if (need and (not have)) {
+                        // copper of its net already at the pad (hand routing, an earlier pass): nothing to do
+                        for v9 in d.get("vias") { if ((v9.get("net") == nm) and (Geo.dist(v9.get("x"), v9.get("y"), q.get(0), q.get(1)) < (Math.max(pad.get("w"), pad.get("h")) / 2.0))) { have = true; } }
+                        for t9 in d.get("tracks") { if (t9.get("net") == nm) { if ((Geo.dist(t9.get("x1"), t9.get("y1"), q.get(0), q.get(1)) < 0.05) or (Geo.dist(t9.get("x2"), t9.get("y2"), q.get(0), q.get(1)) < 0.05)) { have = true; } } }
+                    }
+                    if (need and (not have)) {
+                        a = Geo.padWorldAngle(p, pad);
+                        c = Geo.cosd(a);
+                        sn = Geo.sind(a);
+                        ux = c;
+                        uy = (0.0 - sn);
+                        half = (pad.get("w") / 2.0);
+                        if (pad.get("h") > pad.get("w")) { ux = sn; uy = c; half = (pad.get("h") / 2.0); }
+                        // inward first: toward the centre of the part
+                        if ((((p.get("bx") - q.get(0)) * ux) + ((p.get("by") - q.get(1)) * uy)) < 0.0) { ux = (0.0 - ux); uy = (0.0 - uy); }
+                        w = Drc.widthFor(d, tbl, nm);
+                        w = Math.min(w, Math.max(0.15, Math.min(pad.get("w"), pad.get("h"))));
+                        clr = Drc.lookup(tbl, "c", nm);
+                        viaD = Drc.lookup(tbl, "v", nm);
+                        viaDr = Drc.lookup(tbl, "d", nm);
+                        pl = 0;
+                        if (pm == 2) { pl = 1; }
+                        r0 = (((half + (viaD / 2.0)) + clr) + 0.02);
+                        cands = [];
+                        k = 0;
+                        while (k < 14) {
+                            r = (r0 + (k * 0.15));
+                            cands.add([(q.get(0) + (r * ux)), (q.get(1) + (r * uy))]);
+                            cands.add([(q.get(0) - (r * ux)), (q.get(1) - (r * uy))]);
+                            k++;
+                        }
+                        ring = 0;
+                        while (ring < 6) {
+                            r = (r0 + (ring * 0.3));
+                            k = 0;
+                            while (k < 24) { ang = (k * 15.0); cands.add([(q.get(0) + (r * Geo.cosd(ang))), (q.get(1) + (r * Geo.sind(ang)))]); k++; }
+                            ring++;
+                        }
+                        done = false;
+                        for cv in cands {
+                            if (not done) {
+                                vx = cv.get(0);
+                                vy = cv.get(1);
+                                ok = AutoRoute.inNetZone(d, nm, vx, vy);
+                                ly = 0;
+                                while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
+                                if (ok) { ok = Obs.free(oid, pl, ni, q.get(0), q.get(1), vx, vy, (w / 2.0), clr, 0); }
+                                if (ok) {
+                                    AutoRoute.addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), vx, vy], nm, ni, w, clr);
+                                    d.get("vias").add({"x": vx, "y": vy, "dia": viaD, "drill": viaDr, "net": nm});
+                                    Obs.addCircle(oid, 2, -1, ni, clr, vx, vy, (viaD / 2.0), 0);
+                                    Obs.build(oid, 3.0);
+                                    placed++;
+                                    done = true;
+                                }
+                            }
+                        }
+                        if (not done) { failed++; }
+                    }
+                }
+            }
+        }
+        pi++;
+    }
+    if (placed > 0) { Sync.afterBoard(d); }
+    Hm.free(tbl);
+    return J(["plane fan-out: ", placed, " escape vias for fine-pitch pour pads, ", failed, " found no place"]);
+}
+
+// Track tidy, run after the A* phases. The core's connectivity (Sync.retag, Rats) tests a track end against a pad's bounding rectangle,
+// also for round pads: an A* staircase that passes the corner of a round pad of another net legally (it keeps the clearance to the circle)
+// has a vertex inside that rectangle, and the whole route is then given the other net's name (DRC errors, false joins). Here
+// (1) collinear runs of one net are merged (the staircase vertices go), (2) a vertex still inside a pad rectangle of another net is cut
+// out when the straight shortcut keeps the clearance. The geometry otherwise stays the same; Sync then names the copper right again.
+fn tidy(d: Data, st: Data) -> Int {
+    tracks = d.get("tracks");
+    n = tracks.length();
+    if (n == 0) { return 0; }
+    // vertex use: endpoint key per layer -> count; vias pin a vertex on every layer
+    cnt = {};
+    for t in tracks {
+        for k in [Geo.key(t.get("x1"), t.get("y1")), Geo.key(t.get("x2"), t.get("y2"))] {
+            kk = J([k, "|", t.get("layer")]);
+            if (cnt.has(kk)) { cnt.set(kk, (cnt.get(kk) + 1)); } else { cnt.set(kk, 1); }
+        }
+    }
+    pinned = {};
+    for v in d.get("vias") { pinned.set(Geo.key(v.get("x"), v.get("y")), true); }
+    // pad rectangles (as the core tests them), in a 2 mm grid; pad centres pin a vertex too
+    pads = Rats.padList(d);
+    grid = {};
+    pk = 0;
+    for pd in pads {
+        pinned.set(Geo.key(pd.get(2), pd.get(3)), true);
+        r = (Mx.hypot(pd.get(9), pd.get(10)) + 0.05);
+        gx = Mx.toInt(Math.floor(((pd.get(2) - r) / 2.0)));
+        while (gx <= Mx.toInt(Math.floor(((pd.get(2) + r) / 2.0)))) {
+            gy = Mx.toInt(Math.floor(((pd.get(3) - r) / 2.0)));
+            while (gy <= Mx.toInt(Math.floor(((pd.get(3) + r) / 2.0)))) {
+                gk = J([gx, ",", gy]);
+                if (not grid.has(gk)) { grid.set(gk, []); }
+                grid.get(gk).add(pk);
+                gy++;
+            }
+            gx++;
+        }
+        pk++;
+    }
+    fx = AutoRoute.fixedOf(st);
+    // (1) merge: a track whose end meets exactly one other track of the same net, layer and width, collinear, not pinned
+    byEnd = {};
+    i = 0;
+    while (i < n) {
+        t = tracks.get(i);
+        for k in [Geo.key(t.get("x1"), t.get("y1")), Geo.key(t.get("x2"), t.get("y2"))] {
+            kk = J([k, "|", t.get("layer")]);
+            if (cnt.get(kk) == 2) { if (byEnd.has(kk)) { byEnd.get(kk).add(i); } else { byEnd.set(kk, [i]); } }
+        }
+        i++;
+    }
+    gone = [];
+    i = 0;
+    while (i < n) { gone.add(false); i++; }
+    merged = 0;
+    for kk in byEnd.keys() {
+        pr = byEnd.get(kk);
+        if (pr.length() == 2) {
+            a = pr.get(0);
+            b = pr.get(1);
+            while (gone.get(a) == true) { a = tracks.get(a).get("mergedInto"); }
+            while (gone.get(b) == true) { b = tracks.get(b).get("mergedInto"); }
+            ta = tracks.get(a);
+            tb = tracks.get(b);
+            k0 = kk.split("|").get(0);
+            same = ((ta.get("net") == tb.get("net")) and (ta.get("layer") == tb.get("layer")));
+            same = (same and (Math.abs((ta.get("w") - tb.get("w"))) < 0.0001));
+            same = (same and (not AutoRoute.hasName(fx, ("" + ta.get("net")))));
+            if (((a != b) and (not pinned.has(k0))) and same) {
+                // the far ends: the end of ta that is not at kk, the end of tb that is not at kk
+                ax = ta.get("x1"); ay = ta.get("y1");
+                if (Geo.key(ax, ay) == k0) { ax = ta.get("x2"); ay = ta.get("y2"); }
+                bx = tb.get("x1"); by = tb.get("y1");
+                if (Geo.key(bx, by) == k0) { bx = tb.get("x2"); by = tb.get("y2"); }
+                vx = ta.get("x1"); vy = ta.get("y1");
+                if (Geo.key(vx, vy) != k0) { vx = ta.get("x2"); vy = ta.get("y2"); }
+                l = Geo.dist(ax, ay, bx, by);
+                // collinear: the vertex lies on the straight line within 1 micron
+                cr = Math.abs((((vx - ax) * (by - ay)) - ((vy - ay) * (bx - ax))));
+                if ((l > 0.001) and ((cr / l) < 0.001)) {
+                    ta.set("x1", ax); ta.set("y1", ay); ta.set("x2", bx); ta.set("y2", by);
+                    gone.set(b, true);
+                    tb.set("mergedInto", a);
+                    merged++;
+                }
+            }
+        }
+    }
+    // (2) a remaining free vertex inside a pad rectangle of another net: cut it out when the shortcut is free
+    cut = 0;
+    if (merged > 0) {
+        kt = [];
+        i = 0;
+        while (i < n) { if (gone.get(i) != true) { kt.add(tracks.get(i)); } i++; }
+        d.set("tracks", kt);
+        tracks = kt;
+        n = kt.length();
+    }
+    bad = 0;
+    for t in tracks {
+        for e in [[t.get("x1"), t.get("y1")], [t.get("x2"), t.get("y2")]] {
+            gk = J([Mx.toInt(Math.floor((e.get(0) / 2.0))), ",", Mx.toInt(Math.floor((e.get(1) / 2.0)))]);
+            if (grid.has(gk)) {
+                for pi9 in grid.get(gk) {
+                    pd = pads.get(pi9);
+                    if ((Net.netName(d, pd.get(7)) != t.get("net")) and Sync.layerMatch(pd.get(6), t.get("layer"))) {
+                        if (Geo.ptPad(e.get(0), e.get(1), pd.get(2), pd.get(3), pd.get(9), pd.get(10), pd.get(8)) < 0.01) { bad++; }
+                    }
+                }
+            }
+        }
+    }
+    st.get("log").add(J(["tidy: ", merged, " collinear joints merged, ", bad, " track ends still inside a pad of another net"]));
+    return merged;
+}
 
 // ---- scope API (what the editor and the bench call) ---------------------------------------------------------------------------
 // scope: {"mode": "all" | "unrouted" | "nets" | "conn", "nets": [...], "conn": k}, see AutoRoute.begin. Existing copper is an obstacle in every mode.
@@ -1195,8 +1476,12 @@ fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
     pass = 1;
     while ((pass < 2) and (Rats.compute(d).length() > 0)) {
         Hm.free(st.get("tbl"));
+        lg = st.get("log");
         st = init(d, u, preset(AutoRoute.scopeOpts(scope, opts)));
         while (step(d, st, 400.0) < 1.0) { }
+        lg.add("second pass:");
+        for ln in st.get("log") { lg.add(ln); }
+        st.set("log", lg);
         pass++;
     }
     return st;
