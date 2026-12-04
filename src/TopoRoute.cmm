@@ -1,0 +1,1113 @@
+class TopoRoute;
+use Doc;
+use Net;
+use Rats;
+use Geo;
+use Drc;
+use Sync;
+use Route;
+use Obs;
+use Topo;
+use Host;
+use Mx;
+use Colors;
+use DsnOut;
+use AutoRoute;
+use Setup;
+use Zones;
+use Hm;
+
+// Topological router (built in). Plan: every layer's free copper space is triangulated (Topo); each connection gets a layer and a
+// sequence of triangle gates with consistent wire order (planar, capacity aware), negotiated with relaxed searches and rip-up.
+// Detail: the planned corridor is realised by the exact-clearance A* restricted to that corridor (no vias, one layer).
+// What does not fit goes to the negotiated A* router (vias). Phases: build, plan, detail, leftover, then AutoRoute's own finish.
+
+fn uwEnv() -> Float {
+    e = Sys.env("EEDA_UW");
+    if (empty(e)) { return 1.0; }
+    let v = e.toFloat() else { return 1.0; };
+    return v;
+}
+
+// Portfolio (Weave's variants): the routing is finished once with the default settings; if connections are still open, the board is routed again
+// with the next variant of the settings (untangle, then planes joined after the signals, then a dearer via) and the best result is kept.
+fn pfVariant(base: Data, k: Int) -> Data {
+    o = {};
+    for key in base.keys() { o.set(key, base.get(key)); }
+    // the base (variant 0) is the preset below; the others change one thing each
+    if (k == 1) { o.set("latePlane", false); o.set("through", false); }
+    if (k == 2) { o.set("viaCost", 12.0); }
+    if (k == 3) { o.set("viaCost", 3.0); o.set("untangle", true); }
+    if (k == 4) { o.set("hw", 1.5); }
+    if (k == 5) { o.set("hw", 1.25); }
+    return o;
+}
+
+// The settings the topological router runs with unless the caller says otherwise ("classic": true switches the preset off):
+// pour nets are joined after the signals (latePlane), a connection may start from any pad already joined to its net (through),
+// searches may bend the hard rules (relaxFree), what the strict planner gives up is negotiated (negotiate).
+fn preset(opts: Data) -> Data {
+    o = {};
+    for key in opts.keys() { o.set(key, opts.get(key)); }
+    if (o.get("classic") != true) {
+        for key in ["latePlane", "through", "relaxFree", "negotiate"] { if (empty(o.get(key))) { o.set(key, true); } }
+    }
+    return o;
+}
+
+fn pfVariantPublic(base: Data, k: Int) -> Data { return pfVariant(base, k); }
+
+fn pfNext(d: Data, st: Data) -> Bool {
+    base = st.get("pfOpts");
+    if (empty(base)) { return false; }
+    if (base.get("portfolio") != true) { return false; }
+    Zones.fillAll(d);
+    rr = Rats.compute(d);
+    open = rr.length();
+    plane = 0;
+    for r9 in rr { if (AutoRoute.inAnyZone(d, Net.netName(d, r9.get(4)))) { plane++; } }
+    tl = 0.0;
+    for t in d.get("tracks") { tl = (tl + Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"))); }
+    sc = (((((open - plane) * 1000000.0) + (plane * 100000.0)) + (d.get("vias").length() * 3.0)) + tl);
+    idx = st.get("pfIdx");
+    st.get("log").add(J(["portfolio variant ", idx, ": open ", open, " (plane ", plane, ")", " vias ", d.get("vias").length(), " length ", Mx.fmt(tl, 1), " score ", Mx.fmt(sc, 1)]));
+    if (sc < st.get("pfScore")) { st.set("pfScore", sc); st.set("pfBest", AutoRoute.snapshot(d)); }
+    nv = 2;
+    if (not empty(base.get("pfMax"))) { nv = base.get("pfMax"); }
+    if (((open - plane) == 0) or (idx >= nv)) {
+        if (sc > st.get("pfScore")) { AutoRoute.restore(d, st.get("pfBest")); Sync.afterBoard(d); Zones.fillAll(d); st.get("log").add("portfolio: kept the best variant"); }
+        return false;
+    }
+    log = st.get("log");
+    best = st.get("pfBest");
+    score = st.get("pfScore");
+    pb = st.get("pfBase");
+    u = {"obs": Obs.create()};
+    pff = st.get("pfFill");
+    AutoRoute.restore(d, pb);
+    zi = 0;
+    for zf in d.get("zones") { if (zi < pff.length()) { zf.set("filled", pff.get(zi)); } zi++; }
+    d.set("fillRev", -1);
+    Sync.afterBoard(d);
+    o2 = pfVariant(base, (idx + 1));
+    st2 = init(d, u, o2);
+    for key in st2.keys() { st.set(key, st2.get(key)); }
+    st.set("log", log);
+    st.set("pfBest", best);
+    st.set("pfScore", score);
+    st.set("pfIdx", (idx + 1));
+    st.set("pfOpts", base);
+    log.add(J(["portfolio: routing again with variant ", (idx + 1)]));
+    return true;
+}
+
+fn J(items: List) -> String {
+    s = "";
+    for it in items { s = (s + ("" + it)); }
+    return s;
+}
+
+// world polygon (flat) of a pad
+fn padPoly(p: Data, pad: Data) -> List {
+    q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+    a = Geo.padWorldAngle(p, pad);
+    c = Geo.cosd(a);
+    s = Geo.sind(a);
+    hw = (pad.get("w") / 2.0);
+    hh = (pad.get("h") / 2.0);
+    pts = [];
+    local = [[(0.0 - hw), (0.0 - hh)], [hw, (0.0 - hh)], [hw, hh], [(0.0 - hw), hh]];
+    if (pad.get("shape") == "circle") {
+        local = [];
+        k = 0;
+        while (k < 12) {
+            ang = ((k * 30.0) + 15.0);
+            local.add([(hw * Geo.cosd(ang)), (hw * Geo.sind(ang))]);
+            k++;
+        }
+    }
+    for l in local {
+        pts.add(((q.get(0) + (l.get(0) * c)) + (l.get(1) * s)));
+        pts.add(((q.get(1) - (l.get(0) * s)) + (l.get(1) * c)));
+    }
+    return pts;
+}
+
+fn init(d: Data, u: Data, opts: Data) -> Data {
+    pfBase = AutoRoute.snapshot(d);
+    pfFill = [];
+    for zf in d.get("zones") { pfFill.add(zf.get("filled")); }
+    st = AutoRoute.init(d, u, opts);
+    st.set("pfFill", pfFill);
+    st.set("pfBase", pfBase);
+    st.set("pfU", u);
+    st.set("pfIdx", 0);
+    st.set("pfScore", 1000000000000.0);
+    st.set("pfBest", {});
+    st.set("pfOpts", opts);
+    st.set("topo", true);
+    st.set("phase", "tbuild");
+    st.set("tn", st.get("q").length());
+    st.set("tpos", 0);
+    st.set("tShown", 0.0);
+    st.set("tFail", []);
+    st.set("tDetFail", 0);
+    st.set("tDbg", 0);
+    st.set("tTrace", 0);
+    st.set("tRepair", 0);
+    st.set("tDbg2", 0);
+    st.set("dbgN", 0);
+    st.set("cLog", []);
+    st.set("who", "init");
+    st.set("tTraceBad", 0);
+    st.set("tG1", 0);
+    st.set("tG2", 0);
+    st.set("tG3", 0);
+    st.set("tGiveUp", []);
+    st.set("tLeft", []);
+    st.set("tThrough", 0);
+    st.set("tSkipJ", 0);
+    return st;
+}
+
+// engine chooser used by the app: the topological planner for any state of the board (existing copper is an obstacle), A* when differential pairs are defined
+fn initFor(d: Data, u: Data, opts: Data) -> Data {
+    if ((Setup.get(d).get("routeEngine") == "topo") and empty(d.get("pairs"))) {
+        if (empty(opts.get("portfolio"))) { opts.set("portfolio", true); }
+        return init(d, u, preset(opts));
+    }
+    return AutoRoute.init(d, u, opts);
+}
+
+fn layerOf(am: Int, bm: Int, nl: Int, k: Int) -> Bool {
+    return ((Mx.andi(Mx.shr(am, k), 1) == 1) and (Mx.andi(Mx.shr(bm, k), 1) == 1));
+}
+
+fn build(d: Data, st: Data) {
+    nl = d.get("layers");
+    tbl = st.get("tbl");
+    w = Drc.lookup(tbl, "w", "");
+    clr = Drc.lookup(tbl, "c", "");
+    viaD = Drc.lookup(tbl, "v", "");
+    pitch = (w + clr);
+    hs = [];
+    pm = {};
+    k = 0;
+    while (k < nl) {
+        h = Topo.create();
+        Topo.addPoly(h, 1, -1, DsnOut.boundary(d));
+        hs.add(h);
+        k++;
+    }
+    pi = 0;
+    for p in d.get("parts") {
+        fp = Doc.libFp(d, p);
+        if ((not empty(fp.get("pads"))) and (p.get("placed") == true)) {
+            for pad in fp.get("pads") {
+                poly = padPoly(p, pad);
+                ly = 0;
+                while (ly < nl) {
+                    on = (pad.get("type") != "smd");
+                    if (pad.get("type") == "smd") {
+                        want = 0;
+                        if (p.get("bside") == "B") { want = 1; }
+                        on = (ly == want);
+                    }
+                    if (on and ((pad.get("type") == "np_thru_hole") and (pad.get("drill") > 0.0))) {
+                        qh = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                        Topo.addPoly(hs.get(ly), 2, -1, capsule(qh.get(0), qh.get(1), qh.get(0), qh.get(1), ((pad.get("drill") / 2.0) + (0.01 + Math.max(0.0, (d.get("rules").get("hole") - clr))))));
+                    }
+                    if (on and (pad.get("type") != "np_thru_hole")) {
+                        id = Topo.addPoly(hs.get(ly), 2, Net.padNet(d, pi, pad.get("num")), poly);
+                        key9 = J([ly, "|", pi, "|", pad.get("num")]);
+                        if (not pm.has(key9)) { pm.set(key9, []); }
+                        qq = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                        pm.get(key9).add([id, qq.get(0), qq.get(1)]);
+                    }
+                    ly++;
+                }
+            }
+        }
+        pi++;
+    }
+    // copper that is already there (partial routing): tracks as capsules on their layer, vias on every layer
+    for t in d.get("tracks") {
+        ly = Colors.layerIndex(t.get("layer"));
+        if ((ly >= 0) and (ly < nl)) { Topo.addPoly(hs.get(ly), 2, Drc.netId(d, t.get("net")), capsule(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"), (t.get("w") / 2.0))); }
+    }
+    for v in d.get("vias") {
+        ly = 0;
+        while (ly < nl) { Topo.addPoly(hs.get(ly), 2, Drc.netId(d, v.get("net")), capsule(v.get("x"), v.get("y"), v.get("x"), v.get("y"), (v.get("dia") / 2.0))); ly++; }
+    }
+    Topo.setEdgeClr(d.get("rules").get("edge"));
+    ml = Topo.mlCreate(hs);
+    spc = ((viaD + clr) * 1.6);
+    if (not empty(st.get("opts").get("siteSpacing"))) { if (st.get("opts").get("siteSpacing") > 0.0) { spc = st.get("opts").get("siteSpacing"); } }
+    vr = ((viaD / 2.0) + clr);
+    ns = Topo.mlSeed(ml, spc, (vr + 0.02), (vr + 0.1));
+    st.set("negInc", true);
+    if (not empty(st.get("opts").get("negInc"))) { st.set("negInc", st.get("opts").get("negInc")); }
+    vcost = 6.0;
+    if (not empty(st.get("opts").get("viaCost"))) { vcost = st.get("opts").get("viaCost"); }
+    bl = Topo.mlBuild(ml, pitch, (vr + (w / 2.0)), vcost, clr, w);
+    st.get("log").add(J(["via cost ", vcost]));
+    st.set("tML", ml);
+    Topo.mlSetWeight(ml, 1.6);
+    Topo.mlSetCap(ml, 200000);
+    st.set("tH", hs);
+    st.set("tPM", pm);
+    st.set("tBase", AutoRoute.snapshot(d));
+    st.get("log").add(J(["topological map: ", ns, " via sites, ", bl.get(1), " gates on ", nl, " layers in ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+}
+
+// regular octagon / rectangle with round-ish ends around a segment (flat xy list)
+fn capsule(x1: Float, y1: Float, x2: Float, y2: Float, r: Float) -> List {
+    dx = (x2 - x1);
+    dy = (y2 - y1);
+    l = Math.sqrt(((dx * dx) + (dy * dy)));
+    if (l < 0.001) {
+        pts = [];
+        k = 0;
+        while (k < 8) { a = ((k * 45.0) + 22.5); pts.add((x1 + (r * Geo.cosd(a)))); pts.add((y1 + (r * Geo.sind(a)))); k++; }
+        return pts;
+    }
+    ux = (dx / l);
+    uy = (dy / l);
+    nx = (0.0 - uy);
+    ny = ux;
+    ex = (ux * r);
+    ey = (uy * r);
+    return [((x1 - ex) + (nx * r)), ((y1 - ey) + (ny * r)), ((x2 + ex) + (nx * r)), ((y2 + ey) + (ny * r)), ((x2 + ex) - (nx * r)), ((y2 + ey) - (ny * r)), ((x1 - ex) - (nx * r)), ((y1 - ey) - (ny * r))];
+}
+
+// polygon of a pad on a layer; several pads can share one number: the one nearest to (x, y) is taken
+fn polyOf(st: Data, ly: Int, pad: List, x: Float, y: Float) -> Int {
+    key = J([ly, "|", pad.get(0), "|", pad.get(1)]);
+    if (not st.get("tPM").has(key)) { return -1; }
+    best = -1;
+    bd = 1000000000.0;
+    for e in st.get("tPM").get(key) {
+        dd = Geo.dist(e.get(1), e.get(2), x, y);
+        if (dd < bd) { bd = dd; best = e.get(0); }
+    }
+    return best;
+}
+
+fn addOnce(l: Data, v: Int) {
+    k = 0;
+    found = false;
+    while (k < l.length()) { if (l.get(k) == v) { found = true; } k++; }
+    if (not found) { l.add(v); }
+}
+
+// WeaveEngine router._narrow_again: where connections stay open, the nets that are in their way (and their own) are planned narrow all along, and every
+// open connection is tried again. Returns how many connections were set narrower; the taper widens the copper again wherever it fits.
+fn demote(d: Data, st: Data, n: Int) -> Int {
+    floor = d.get("rules").get("min_track");
+    if (floor <= 0.0) { return 0; }
+    tbl = st.get("tbl");
+    nets = {};
+    ci = 0;
+    while (ci < n) {
+        if (st.get("tOk").get(ci) != true) {
+            nets.set(st.get("q").get(ci).get("net"), true);
+            r = plan1(d, st, ci, 1);
+            if (r.get(0) == 1) {
+                k = 5;
+                while (k < r.length()) { nets.set(st.get("q").get(r.get(k)).get("net"), true); k++; }
+            }
+        }
+        ci++;
+    }
+    if (empty(d.get("narrowPads"))) { d.set("narrowPads", []); }
+    if (empty(d.get("narrowW"))) { d.set("narrowW", {}); }
+    cnt = 0;
+    i = 0;
+    while (i < n) {
+        c = st.get("q").get(i);
+        if (not empty(nets.get(c.get("net")))) {
+            wide = Drc.widthForConn(d, tbl, c);
+            w0 = c.get("w0");
+            if (empty(w0)) { w0 = 0.0; }
+            if ((wide > (floor + 0.0001)) and (w0 <= 0.0)) {
+                c.set("w0", floor);
+                Topo.mlSetWidth(st.get("tML"), i, floor);
+                if (st.get("tOk").get(i) == true) { Topo.mlRip(st.get("tML"), i); st.set("tOk", st.get("tOk")); st.get("tOk").set(i, false); }
+                d.get("narrowW").set(c.get("net"), floor);
+                d.get("narrowPads").add([c.get("net"), c.get("ax"), c.get("ay"), 0.6, wide]);
+                d.get("narrowPads").add([c.get("net"), c.get("bx"), c.get("by"), 0.6, wide]);
+                cnt++;
+            }
+        }
+        i++;
+    }
+    st.get("log").add(J(["demote: ", nets.length(), " nets planned narrow, ", cnt, " connections set narrower"]));
+    return cnt;
+}
+
+// plan connection ci: mode 0 commits (returns [ok, cost, pieces, vias, failSite, blockers...]), 1 relaxed search naming blockers, 2 dry run
+fn padKey(p: List, x: Float, y: Float) -> String { return J([p.get(0), ":", p.get(1), "@", Mx.fmt(x, 3), ",", Mx.fmt(y, 3)]); }
+
+// Weave's 'through' (plan/path.find): a connection may start from, or end on, any pad already joined to its own ends by connections planned before it.
+// Components are worked out from the planned connections of the net; returns [altStarts, altGoals, startInfo, goalInfo] (rows [raw poly per layer]; info [pad, x, y]) or null when both ends are already joined
+fn throughSets(d: Data, st: Data, ci: Int) -> List {
+    c = st.get("q").get(ci);
+    if (not st.has("tNet")) {
+        nm = {};
+        i = 0;
+        while (i < st.get("tn")) {
+            k = ("" + st.get("q").get(i).get("ni"));
+            if (not nm.has(k)) { nm.set(k, []); }
+            nm.get(k).add(i);
+            i++;
+        }
+        st.set("tNet", nm);
+    }
+    cs = st.get("tNet").get(("" + c.get("ni")));
+    adj = {};
+    info = {};
+    for cj in cs {
+        if ((cj != ci) and (st.get("tOk").get(cj) == true)) {
+            cq = st.get("q").get(cj);
+            ka = padKey(cq.get("pa"), cq.get("ax"), cq.get("ay"));
+            kb = padKey(cq.get("pb"), cq.get("bx"), cq.get("by"));
+            if (not adj.has(ka)) { adj.set(ka, []); }
+            if (not adj.has(kb)) { adj.set(kb, []); }
+            adj.get(ka).add(kb);
+            adj.get(kb).add(ka);
+            info.set(ka, [cq.get("pa"), cq.get("ax"), cq.get("ay")]);
+            info.set(kb, [cq.get("pb"), cq.get("bx"), cq.get("by")]);
+        }
+    }
+    ka0 = padKey(c.get("pa"), c.get("ax"), c.get("ay"));
+    kb0 = padKey(c.get("pb"), c.get("bx"), c.get("by"));
+    ca = [ka0];
+    seenA = {};
+    seenA.set(ka0, true);
+    qi = 0;
+    while (qi < ca.length()) {
+        k = ca.get(qi);
+        qi++;
+        if (adj.has(k)) { for k2 in adj.get(k) { if (not seenA.has(k2)) { seenA.set(k2, true); ca.add(k2); } } }
+    }
+    if (seenA.has(kb0)) { return []; }
+    cb = [kb0];
+    seenB = {};
+    seenB.set(kb0, true);
+    qi = 0;
+    while (qi < cb.length()) {
+        k = cb.get(qi);
+        qi++;
+        if (adj.has(k)) { for k2 in adj.get(k) { if (not seenB.has(k2)) { seenB.set(k2, true); cb.add(k2); } } }
+    }
+    nl = d.get("layers");
+    aS = [];
+    iS = [];
+    for k in ca { if (k != ka0) { row = []; ly = 0; while (ly < nl) { row.add(polyOf(st, ly, info.get(k).get(0), info.get(k).get(1), info.get(k).get(2))); ly++; } aS.add(row); iS.add(info.get(k)); } }
+    aG = [];
+    iG = [];
+    for k in cb { if (k != kb0) { row = []; ly = 0; while (ly < nl) { row.add(polyOf(st, ly, info.get(k).get(0), info.get(k).get(1), info.get(k).get(2))); ly++; } aG.add(row); iG.add(info.get(k)); } }
+    return [aS, aG, iS, iG];
+}
+
+fn plan1(d: Data, st: Data, ci: Int, mode: Int) -> List {
+    c = st.get("q").get(ci);
+    thr = [];
+    if (st.get("opts").get("through") == true) {
+        if (c.has("pa0")) {
+            c.set("pa", c.get("pa0")); c.set("pb", c.get("pb0"));
+            c.set("ax", c.get("ax0")); c.set("ay", c.get("ay0")); c.set("bx", c.get("bx0")); c.set("by", c.get("by0"));
+            c.set("am", c.get("am0")); c.set("bm", c.get("bm0"));
+        }
+        thr = throughSets(d, st, ci);
+        if (thr.length() == 0) { st.set("tSkipJ", (st.get("tSkipJ") + 1)); if (st.get("tP1") == true) { Topo.mlP1Skip(st.get("tML"), ci); } return [2]; }
+        Topo.mlSetAlt(st.get("tML"), thr.get(0), thr.get(1));
+    }
+    r = plan1b(d, st, ci, mode, c);
+    if (st.get("opts").get("through") == true) {
+        Topo.mlSetAlt(st.get("tML"), [], []);
+        if ((mode == 0) and (r.get(0) == 1)) {
+            en = Topo.mlEnds(st.get("tML"), ci);
+            if ((en.get(0) >= 0) or (en.get(1) >= 0)) {
+                if (not c.has("pa0")) {
+                    c.set("pa0", c.get("pa")); c.set("pb0", c.get("pb")); c.set("ax0", c.get("ax")); c.set("ay0", c.get("ay")); c.set("bx0", c.get("bx")); c.set("by0", c.get("by")); c.set("am0", c.get("am")); c.set("bm0", c.get("bm"));
+                }
+                if (en.get(0) >= 0) { inf = thr.get(2).get(en.get(0)); c.set("pa", inf.get(0)); c.set("ax", inf.get(1)); c.set("ay", inf.get(2)); c.set("am", AutoRoute.padMask(d, inf.get(0).get(0), inf.get(0).get(1))); }
+                if (en.get(1) >= 0) { inf = thr.get(3).get(en.get(1)); c.set("pb", inf.get(0)); c.set("bx", inf.get(1)); c.set("by", inf.get(2)); c.set("bm", AutoRoute.padMask(d, inf.get(0).get(0), inf.get(0).get(1))); }
+                st.set("tThrough", (st.get("tThrough") + 1));
+            }
+        }
+    }
+    return r;
+}
+
+fn plan1b(d: Data, st: Data, ci: Int, mode: Int, c: Data) -> List {
+    nl = d.get("layers");
+    sp = [];
+    gp = [];
+    ly = 0;
+    while (ly < nl) {
+        sp.add(polyOf(st, ly, c.get("pa"), c.get("ax"), c.get("ay")));
+        gp.add(polyOf(st, ly, c.get("pb"), c.get("bx"), c.get("by")));
+        ly++;
+    }
+    if (((mode == 0) and (st.get("tP1") == true)) and (Topo.mlP1Pending(st.get("tML"), ci) == 1)) { return Topo.mlP1Place(st.get("tML"), ci, 4); }
+    if ((mode == 0) and (st.get("opts").get("via0") == true)) {
+        r0 = Topo.mlRoute(st.get("tML"), ci, c.get("ni"), sp, gp, c.get("bx"), c.get("by"), 2, [8.0, 30.0, 0.3], 0);
+        if (r0.get(0) == 1) { return Topo.mlRoute(st.get("tML"), ci, c.get("ni"), sp, gp, c.get("bx"), c.get("by"), 0, [8.0, 30.0, 0.3], 0); }
+    }
+    return Topo.mlRoute(st.get("tML"), ci, c.get("ni"), sp, gp, c.get("bx"), c.get("by"), mode, [8.0, 30.0, 0.3], 4);
+}
+
+// Weave phase 1 set-up: every connection with its pads on each layer; the parameters come from the options
+fn p1Setup(d: Data, st: Data, n: Int) {
+    nl = d.get("layers");
+    o = st.get("opts");
+    pk = [6, 0.5, 3, 1, 1, 1, 1, 0.5, 2.0, 50.0, 5.0, 0.5];
+    if (not empty(o.get("p1K"))) { pk.set(0, o.get("p1K")); }
+    if (not empty(o.get("p1Restarts"))) { pk.set(2, o.get("p1Restarts")); }
+    if (not empty(o.get("p1Seed"))) { pk.set(3, o.get("p1Seed")); }
+    if (o.get("p1NoRegret") == true) { pk.set(4, 0); }
+    if (o.get("p1NoLook") == true) { pk.set(5, 0); }
+    if (o.get("p1NoDemand") == true) { pk.set(6, 0); }
+    Topo.mlP1Init(st.get("tML"), pk);
+    i = 0;
+    while (i < n) {
+        c = st.get("q").get(i);
+        sp = [];
+        gp = [];
+        ly = 0;
+        while (ly < nl) {
+            sp.add(polyOf(st, ly, c.get("pa"), c.get("ax"), c.get("ay")));
+            gp.add(polyOf(st, ly, c.get("pb"), c.get("bx"), c.get("by")));
+            ly++;
+        }
+        Topo.mlP1Add(st.get("tML"), i, c.get("ni"), sp, gp, c.get("ax"), c.get("ay"), c.get("bx"), c.get("by"));
+        i++;
+    }
+}
+
+// Weave's regret order (plan/commit.py): the connection with the most to lose from a bad route goes first. Regret = cost of its second distinct route
+// less its best, both on the empty board; one route only: first; none: last.
+fn regOrder(d: Data, st: Data, n: Int) {
+    nl = d.get("layers");
+    reg = [];
+    i = 0;
+    while (i < n) {
+        c = st.get("q").get(i);
+        sp = [];
+        gp = [];
+        ly = 0;
+        while (ly < nl) {
+            sp.add(polyOf(st, ly, c.get("pa"), c.get("ax"), c.get("ay")));
+            gp.add(polyOf(st, ly, c.get("pb"), c.get("bx"), c.get("by")));
+            ly++;
+        }
+        r = Topo.mlRegret(st.get("tML"), i, c.get("ni"), sp, gp, c.get("bx"), c.get("by"), 0.25, 0);
+        reg.add(r.get(1));
+        i++;
+    }
+    ord = st.get("tOrd");
+    a = 0;
+    while (a < n) {
+        best = a;
+        b = (a + 1);
+        while (b < n) { if (reg.get(ord.get(b)) > reg.get(ord.get(best))) { best = b; } b++; }
+        t = ord.get(a); ord.set(a, ord.get(best)); ord.set(best, t);
+        a++;
+    }
+    st.get("log").add("regret order computed");
+}
+
+// Weave's negotiated rip-up and reroute (plan/ripup.py): what the strict planner gave up on is tried again with over-full gates allowed at a price that rises each round
+fn negPlan(d: Data, st: Data, n: Int) {
+    nl = d.get("layers");
+    tbl = st.get("tbl");
+    wv = ((2.0 * Drc.lookup(tbl, "c", "")) + Drc.lookup(tbl, "w", ""));
+    wv = (wv + Drc.lookup(tbl, "v", ""));
+    worth = (nl * wv);
+    nd = 0;
+    i = 0;
+    while (i < n) {
+        if (st.get("tOk").get(i) != true) {
+            c = st.get("q").get(i);
+            sp = [];
+            gp = [];
+            ly = 0;
+            same = false;
+            while (ly < nl) {
+                a = polyOf(st, ly, c.get("pa"), c.get("ax"), c.get("ay"));
+                b = polyOf(st, ly, c.get("pb"), c.get("bx"), c.get("by"));
+                if ((a >= 0) and (a == b)) { same = true; }
+                sp.add(a);
+                gp.add(b);
+                ly++;
+            }
+            if (not same) { nd = (nd + Topo.mlDeclare(st.get("tML"), i, c.get("ni"), sp, gp, c.get("bx"), c.get("by"))); }
+        }
+        i++;
+    }
+    nv = 6.0;
+    if (not empty(st.get("opts").get("negVia"))) { nv = st.get("opts").get("negVia"); }
+    r = Topo.mlNegotiate(st.get("tML"), worth, [0.5, 1.5, 100.0, 1.0, 30, 8, 3, 3.0, nv, 4, 60000.0]);
+    got = 0;
+    i = 0;
+    while (i < n) {
+        if ((st.get("tOk").get(i) != true) and (Topo.mlHas(st.get("tML"), i) == 1)) { st.get("tOk").set(i, true); got++; }
+        i++;
+    }
+    st.get("log").add(J(["negotiate: ", nd, " declared, ", r.get(0), " rounds, ", got, " more planned, open ", r.get(1), " overflow ", r.get(2), " ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+}
+
+// display the plan: polylines through the gates of every planned connection, vias at the sites
+fn showPlan(d: Data, st: Data) {
+    AutoRoute.restore(d, st.get("tBase"));
+    tbl = st.get("tbl");
+    viaD = Drc.lookup(tbl, "v", "");
+    ci = 0;
+    for c in st.get("q") {
+        if (st.get("tOk").get(ci) == true) {
+            pcs = Topo.mlPieces(st.get("tML"), ci);
+            np = (pcs.length() - 1);
+            vl = pcs.get(np);
+            w = Drc.widthForConn(d, tbl, c);
+            px = c.get("ax");
+            py = c.get("ay");
+            pk = 0;
+            while (pk < np) {
+                pc = pcs.get(pk);
+                ly = pc.get(0);
+                g = 1;
+                while ((g + 3) < pc.length()) {
+                    mx = ((pc.get(g) + pc.get((g + 2))) / 2.0);
+                    my = ((pc.get((g + 1)) + pc.get((g + 3))) / 2.0);
+                    d.get("tracks").add({"x1": px, "y1": py, "x2": mx, "y2": my, "w": w, "layer": Colors.layerName(ly), "net": c.get("net")});
+                    px = mx;
+                    py = my;
+                    g = (g + 4);
+                }
+                ex = c.get("bx");
+                ey = c.get("by");
+                if ((pk * 2) < vl.length()) { ex = vl.get((pk * 2)); ey = vl.get(((pk * 2) + 1)); d.get("vias").add({"x": ex, "y": ey, "dia": viaD, "drill": (viaD / 2.0), "net": c.get("net")}); }
+                d.get("tracks").add({"x1": px, "y1": py, "x2": ex, "y2": ey, "w": w, "layer": Colors.layerName(ly), "net": c.get("net")});
+                px = ex;
+                py = ey;
+                pk++;
+            }
+        }
+        ci++;
+    }
+    Doc.touch(d);
+}
+
+fn corridorOf(pc: List, grow: Float, w: Float, sx: Float, sy: Float, ex: Float, ey: Float) -> List {
+    out = [sx, sy, (grow + (w * 2.0))];
+    k = 1;
+    while ((k + 3) < pc.length()) {
+        l = Geo.dist(pc.get(k), pc.get((k + 1)), pc.get((k + 2)), pc.get((k + 3)));
+        out.add((pc.get(k) + pc.get((k + 2))) / 2.0);
+        out.add((pc.get((k + 1)) + pc.get((k + 3))) / 2.0);
+        out.add(((l / 2.0) + (w + grow)));
+        k = (k + 4);
+    }
+    out.add(ex);
+    out.add(ey);
+    out.add((grow + (w * 2.0)));
+    return out;
+}
+
+fn keep(l: Data, n: Int) -> List {
+    out = [];
+    k = 0;
+    while (k < n) { out.add(l.get(k)); k++; }
+    return out;
+}
+
+// lay the planned pieces of one connection as exact traces (each piece restricted to its corridor); vias go in at the sites
+// greedy shortcut of a polyline (flat x,y list): from each point jump to the farthest later point (within a window) that is still free
+fn pull(oid: Int, ly: Int, ni: Int, pts: List, hw: Float, clr: Float) -> List {
+    n = (pts.length() / 2);
+    out = [pts.get(0), pts.get(1)];
+    i = 0;
+    while (i < (n - 1)) {
+        j = (n - 1);
+        if (j > (i + 60)) { j = (i + 60); }
+        found = false;
+        while ((not found) and (j > (i + 1))) {
+            if (Obs.free(oid, ly, ni, pts.get((i * 2)), pts.get(((i * 2) + 1)), pts.get((j * 2)), pts.get(((j * 2) + 1)), hw, clr, -1)) { found = true; } else { j = (j - 1); }
+        }
+        out.add(pts.get((j * 2)));
+        out.add(pts.get(((j * 2) + 1)));
+        i = j;
+    }
+    return out;
+}
+
+// every planned via is a reservation in the obstacle map while the wires are drawn: a straight shortcut or a fallback path of another
+// connection must not take the place where a connection drawn later will put its via (the map would not know about it yet)
+fn reserveSites(d: Data, st: Data) {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    n = st.get("tn");
+    ci = 0;
+    nres = 0;
+    nbad = 0;
+    pts9 = [];
+    while (ci < n) {
+        if ((st.get("tOk").get(ci) == true) and (st.get("tLaid").get(ci) != true)) {
+            c = st.get("q").get(ci);
+            nm = c.get("net");
+            clr = Drc.lookup(tbl, "c", nm);
+            viaD = Drc.lookup(tbl, "v", nm);
+            pcs = Topo.mlPieces(st.get("tML"), ci);
+            vl = pcs.get((pcs.length() - 1));
+            k = 0;
+            while ((k + 1) < vl.length()) {
+                Obs.addCircle(oid, 2, -1, c.get("ni"), clr, vl.get(k), vl.get((k + 1)), (viaD / 2.0), (9000000000 + ci));
+                nres = (nres + 1);
+                pts9.add(vl.get(k));
+                pts9.add(vl.get((k + 1)));
+                k = (k + 2);
+            }
+        }
+        ci++;
+    }
+    Obs.build(oid, 3.0);
+    k = 0;
+    while ((k + 1) < pts9.length()) {
+        if (Obs.free(oid, 0, -9, pts9.get(k), pts9.get((k + 1)), pts9.get(k), pts9.get((k + 1)), 0.05, 0.0, -1)) { nbad = (nbad + 1); }
+        k = (k + 2);
+    }
+    st.get("log").add(J(["reserved ", nres, " via sites, not seen by a probe: ", nbad]));
+}
+
+fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
+    c = st.get("q").get(ci);
+    tbl = st.get("tbl");
+    nm = c.get("net");
+    w = Drc.widthForConn(d, tbl, c);
+    clr = Drc.lookup(tbl, "c", nm);
+    viaD = Drc.lookup(tbl, "v", nm);
+    pitch = Math.max(0.05, Math.min(0.2, ((w + clr) / 3.0)));
+    pcs = Topo.mlPieces(st.get("tML"), ci);
+    np = (pcs.length() - 1);
+    vl = pcs.get(np);
+    nt0 = d.get("tracks").length();
+    nv0 = d.get("vias").length();
+    sx = c.get("ax");
+    sy = c.get("ay");
+    pk = 0;
+    ok = true;
+    while (ok and (pk < np)) {
+        pc = pcs.get(pk);
+        ly = pc.get(0);
+        ex = c.get("bx");
+        ey = c.get("by");
+        last = ((pk + 1) == np);
+        if (not last) { ex = vl.get((pk * 2)); ey = vl.get(((pk * 2) + 1)); }
+        got = false;
+        xi = 0;
+        xmax = 4;
+        if (st.get("opts").get("notaut") == true) { xmax = 0; }
+        while ((not got) and (xi < xmax)) {
+            xm = 0.0;
+            if (xi == 1) { xm = 0.03; }
+            if (xi == 2) { xm = 0.1; }
+            if (xi == 3) { xm = 0.3; }
+            tp = Topo.mlTrace(st.get("tML"), ci, pk, sx, sy, ex, ey, w, clr, xm);
+            if (tp.length() >= 4) {
+                tp = pull(st.get("oid"), ly, c.get("ni"), tp, (w / 2.0), clr);
+                good = true;
+                ti = 0;
+                while (good and ((ti + 3) < tp.length())) {
+                    good = Obs.free(st.get("oid"), ly, c.get("ni"), tp.get(ti), tp.get((ti + 1)), tp.get((ti + 2)), tp.get((ti + 3)), (w / 2.0), clr, -1);
+                    ti = (ti + 2);
+                }
+                if (good) {
+                    vias = [];
+                    if (not last) { vias.add([ex, ey]); }
+                    st.set("who", J(["taut x", xi]));
+                    AutoRoute.commit(d, st, c, {"segs": [[ly, tp]], "vias": vias});
+                    got = true;
+                    st.set("tTrace", (st.get("tTrace") + 1));
+                }
+            }
+            xi++;
+        }
+        if (not got) {
+            st.set("tTraceBad", (st.get("tTraceBad") + 1));
+            bx9 = ((sx + ex) / 2.0);
+            by9 = ((sy + ey) / 2.0);
+            tq = Topo.mlTrace(st.get("tML"), ci, pk, sx, sy, ex, ey, w, clr, 0.03);
+            bq = 0;
+            bad = -1;
+            while ((bad < 0) and ((bq + 3) < tq.length())) {
+                if (not Obs.free(st.get("oid"), ly, c.get("ni"), tq.get(bq), tq.get((bq + 1)), tq.get((bq + 2)), tq.get((bq + 3)), (w / 2.0), clr, -1)) { bad = bq; }
+                bq = (bq + 2);
+            }
+            if (bad >= 0) { bx9 = ((tq.get(bad) + tq.get((bad + 2))) / 2.0); by9 = ((tq.get((bad + 1)) + tq.get((bad + 3))) / 2.0); }
+            st.get("tBadAt").set(ci, [bx9, by9]);
+            if ((st.get("tRepair") == 4) and (st.get("tDbg2") < 16)) {
+                st.set("tDbg2", (st.get("tDbg2") + 1));
+                qq = [];
+                if (bad >= 0) { qq = Obs.query(st.get("oid"), ly, c.get("ni"), tq.get(bad), tq.get((bad + 1)), tq.get((bad + 2)), tq.get((bad + 3)), (w / 2.0), clr, -1); }
+                st.get("log").add(J(["final failure: ", nm, " L", ly, " piece ", pk, "/", np, " ", Mx.fmt(sx, 2), ",", Mx.fmt(sy, 2), " -> ", Mx.fmt(ex, 2), ",", Mx.fmt(ey, 2), " pts ", (tq.length() / 2), " bad at ", Mx.fmt(bx9, 2), ",", Mx.fmt(by9, 2), " ", qq, " w ", w, " clr ", clr]));
+            }
+        }
+        grow = 0.5;
+        tries = 0;
+        while ((not got) and (tries < 3)) {
+            corr = corridorOf(pc, grow, w, sx, sy, ex, ey);
+            r = Route.corridor(st.get("oid"), d.get("layers"), c.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, sx, sy, Mx.shl(1, ly), ex, ey, Mx.shl(1, ly), 2.0, pitch, corr, true, 400000);
+            if (not empty(r.get("segs"))) {
+                vias = [];
+                if (not last) { vias.add([ex, ey]); }
+                st.set("who", "corridor");
+                AutoRoute.commit(d, st, c, {"segs": r.get("segs"), "vias": vias});
+                got = true;
+            } else { grow = ((grow * 2.5) + 0.5); }
+            tries++;
+        }
+        if (not got) {
+            ok = false;
+            if (st.get("tDbg") < 6) {
+                st.set("tDbg", (st.get("tDbg") + 1));
+                big = corridorOf(pc, 50.0, w, sx, sy, ex, ey);
+                r9 = Route.corridor(st.get("oid"), d.get("layers"), c.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, sx, sy, Mx.shl(1, ly), ex, ey, Mx.shl(1, ly), 2.0, pitch, big, true, 400000);
+                st.get("log").add(J(["detail debug: ", nm, " piece ", pk, "/", np, " layer ", ly, " from ", Mx.fmt(sx, 2), ",", Mx.fmt(sy, 2), " to ", Mx.fmt(ex, 2), ",", Mx.fmt(ey, 2), " gates ", ((pc.length() - 1) / 4), " free-corridor result ", r9.get("segs").length()]));
+                ra = Route.corridor(st.get("oid"), d.get("layers"), c.get("ni"), (clr / 2.0), (w / 4.0), (viaD / 2.0), clr, sx, sy, Mx.shl(1, ly), ex, ey, Mx.shl(1, ly), 2.0, pitch, big, true, 400000);
+                rb = Route.corridor(st.get("oid"), d.get("layers"), c.get("ni"), 0.0, 0.01, (viaD / 2.0), clr, sx, sy, Mx.shl(1, ly), ex, ey, Mx.shl(1, ly), 2.0, pitch, big, true, 400000);
+                st.get("log").add(J(["   half rules ", ra.get("segs").length(), " hairline ", rb.get("segs").length(), " w ", w, " clr ", clr, " pitch ", pitch]));
+            }
+        }
+        sx = ex;
+        sy = ey;
+        pk++;
+    }
+    if (not ok) {
+        // undo what this connection added
+        d.set("tracks", keep(d.get("tracks"), nt0));
+        d.set("vias", keep(d.get("vias"), nv0));
+        Drc.buildObs(d, st.get("oid"), tbl);
+        reserveSites(d, st);
+        st.set("vias", (st.get("vias") - (vl.length() / 2)));
+        return false;
+    }
+    return true;
+}
+
+fn repMax() -> Int {
+    e = Sys.env("EEDA_REPAIRS");
+    if (empty(e)) { return 4; }
+    let v = e.toInt() else { return 4; };
+    return v;
+}
+
+// one time slice; returns progress 0..1 (1 = done)
+fn step(d: Data, st: Data, ms: Float) -> Float {
+    t0 = Host.ticks();
+    ph = st.get("phase");
+    n = st.get("tn");
+    if (ph == "tbuild") {
+        st.set("tT0", Host.ticks());
+        st.set("liveMsg", "triangulating the board and placing via sites ...");
+        build(d, st);
+        st.set("tOk", []);
+        i = 0;
+        st.set("tBadAt", []);
+        st.set("tLaid", []);
+        st.set("tEver", []);
+        st.set("tDetRound", -1);
+        while (i < n) { Topo.mlSetWidth(st.get("tML"), i, Drc.widthForConn(d, st.get("tbl"), st.get("q").get(i))); st.get("tOk").add(false); st.get("tBadAt").add([]); st.get("tLaid").add(false); st.get("tEver").add(false); i++; }
+        if (st.get("opts").get("relaxFree") == true) { Topo.mlSetRelaxHard(st.get("tML"), 0); }
+        if (not empty(st.get("opts").get("hw"))) { Topo.mlSetWeight(st.get("tML"), st.get("opts").get("hw")); }
+        st.set("tOrd", []);
+        i = 0;
+        while (i < n) { st.get("tOrd").add(i); i++; }
+        if (st.get("opts").get("regret") == true) { regOrder(d, st, n); }
+        st.set("phase", "tplan");
+        if (st.get("opts").get("phase1") == true) { p1Setup(d, st, n); st.set("phase", "tp1"); st.set("tP1", true); st.set("tP1i", 0); st.set("tP1s", 0); st.set("tP1w", ["demand and lookahead", "candidates"]); }
+        return 0.05;
+    }
+    if (ph == "tp1") {
+        // Weave's phase 1: candidates for every connection, then one global selection; connections are placed in regret order in tplan
+        sg = st.get("tP1s");
+        while (((Host.ticks() - t0) < ms) and (st.get("tP1i") < n)) {
+            if (sg == 0) { Topo.mlP1Prep(st.get("tML"), st.get("tP1i")); } else { Topo.mlP1Gen(st.get("tML"), st.get("tP1i")); }
+            st.set("tP1i", (st.get("tP1i") + 1));
+        }
+        st.set("liveMsg", J(["phase 1: ", st.get("tP1w").get(sg), " ", st.get("tP1i"), " of ", n]));
+        if (st.get("tP1i") >= n) {
+            st.set("tP1i", 0);
+            if (sg == 0) { st.set("tP1s", 1); }
+            else {
+                sr = Topo.mlP1Select(st.get("tML"));
+                st.get("log").add(J(["phase 1: ", sr.get(1), " candidates, selection cost ", Mx.fmt(sr.get(0), 1), ", generate ", Mx.fmt(sr.get(2), 0), " ms, select ", Mx.fmt(sr.get(3), 0), " ms, ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+                st.set("phase", "tplan");
+            }
+        }
+        return 0.05;
+    }
+    if (ph == "tplan") {
+        while (((Host.ticks() - t0) < ms) and (st.get("tpos") < n)) {
+            if (st.get("tP1") == true) {
+                ci = Topo.mlP1Next(st.get("tML"));
+                if (ci < 0) { st.set("tpos", n); } else { st.set("tpos", (st.get("tpos") + 1)); }
+            } else {
+                ci = st.get("tOrd").get(st.get("tpos"));
+                st.set("tpos", (st.get("tpos") + 1));
+            }
+            if (ci >= 0) {
+                r = plan1(d, st, ci, 0);
+                if (st.get("tP1") == true) { if (Topo.mlP1Pending(st.get("tML"), ci) == 1) { Topo.mlP1Skip(st.get("tML"), ci); } }
+                if (r.get(0) == 1) { st.get("tOk").set(ci, true); } else { if (r.get(0) != 2) { st.get("tFail").add(ci); } }
+            }
+        }
+        st.set("liveMsg", J(["planning ", st.get("tpos"), " of ", n, " connections, ", st.get("tFail").length(), " need rip-up"]));
+        if ((Host.ticks() - st.get("tShown")) > 150.0) { st.set("tShown", Host.ticks()); showPlan(d, st); }
+        if (st.get("tpos") >= n) { st.set("phase", "trip"); st.set("tRounds", 0); }
+        return (0.05 + (0.3 * (st.get("tpos") / Math.max(n, 1))));
+    }
+    if (ph == "trip") {
+        // rip-up and re-plan: a relaxed search names the wires in the way; they are ripped and queued again
+        budget = (n * 8);
+        if (st.get("tRepairing") == true) { budget = 80; }
+        while (((Host.ticks() - t0) < ms) and ((not empty(st.get("tFail"))) and (st.get("tRounds") < budget))) {
+            st.set("tRounds", (st.get("tRounds") + 1));
+            ci = st.get("tFail").get(0);
+            tf0 = [];
+            tk = 1;
+            while (tk < st.get("tFail").length()) { tf0.add(st.get("tFail").get(tk)); tk++; }
+            st.set("tFail", tf0);
+            r = plan1(d, st, ci, 1);
+            if (r.get(0) == 1) {
+                blk = [];
+                k = 5;
+                while (k < r.length()) { blk.add(r.get(k)); k++; }
+                for b in blk { Topo.mlRip(st.get("tML"), b); st.get("tOk").set(b, false); }
+                r2 = plan1(d, st, ci, 0);
+                if (r2.get(0) == 1) {
+                    st.get("tOk").set(ci, true);
+                    for b in blk { addOnce(st.get("tFail"), b); }
+                } else { st.get("tGiveUp").add(ci); st.set("tG1", (st.get("tG1") + 1)); if (r2.get(4) >= 0) { st.set("tG3", (st.get("tG3") + 1)); } for b in blk { addOnce(st.get("tFail"), b); } }
+            } else {
+                st.get("tGiveUp").add(ci);
+                st.set("tG2", (st.get("tG2") + 1));
+                if (st.get("tG2") < 8) {
+                    cc = st.get("q").get(ci);
+                    ds = J(["no path: ", cc.get("net"), " ", cc.get("pa"), "->", cc.get("pb"), " at ", Mx.fmt(cc.get("ax"), 2), ",", Mx.fmt(cc.get("ay"), 2), " ->", Mx.fmt(cc.get("bx"), 2), ",", Mx.fmt(cc.get("by"), 2)]);
+                    ly = 0;
+                    while (ly < d.get("layers")) {
+                        pa9 = polyOf(st, ly, cc.get("pa"), cc.get("ax"), cc.get("ay"));
+                        pb9 = polyOf(st, ly, cc.get("pb"), cc.get("bx"), cc.get("by"));
+                        ta = 0;
+                        tb = 0;
+                        if (pa9 >= 0) { ta = Topo.terminals(st.get("tH").get(ly), pa9); }
+                        if (pb9 >= 0) { tb = Topo.terminals(st.get("tH").get(ly), pb9); }
+                        ds = J([ds, " | L", ly, " ", pa9, ":", ta, " ", pb9, ":", tb]);
+                        ly++;
+                    }
+                    st.get("log").add(ds);
+                }
+            }
+        }
+        st.set("liveMsg", J(["re-planning: ", st.get("tFail").length(), " waiting, round ", st.get("tRounds")]));
+        if ((Host.ticks() - st.get("tShown")) > 150.0) { st.set("tShown", Host.ticks()); showPlan(d, st); }
+        if (((empty(st.get("tFail")) or (st.get("tRounds") >= budget)) and (st.get("opts").get("renarrow") == true)) and (st.get("tNarrowed") != true)) {
+            pn9 = 0;
+            for o9 in st.get("tOk") { if (o9 != true) { pn9++; } }
+            if (pn9 > 0) {
+                st.set("tNarrowed", true);
+                if (demote(d, st, n) > 0) {
+                    tf9 = [];
+                    k9 = 0;
+                    while (k9 < n) { if (st.get("tOk").get(k9) != true) { tf9.add(k9); } k9++; }
+                    st.set("tFail", tf9);
+                    st.set("tGiveUp", []);
+                    st.set("tRounds", 0);
+                    return 0.4;
+                }
+            }
+        }
+        if (empty(st.get("tFail")) or (st.get("tRounds") >= budget)) {
+            pn = 0;
+            for o in st.get("tOk") { if (o == true) { pn++; } }
+            st.get("log").add(J(["plan stats (search ms, commit ms, rip ms, searches, expansions, failed): ", Json.encode(Topo.mlStats())]));
+            if (st.get("tP1") == true) { st.get("log").add(J(["phase 1 stats (candidates, gen ms, select ms, placed corridor, wide, free, failed, pitch): ", Json.encode(Topo.mlP1Stats(st.get("tML")))])); }
+            st.get("log").add(J(["through: ", st.get("tThrough"), " ends moved, ", st.get("tSkipJ"), " skipped as joined"]));
+            st.get("log").add(J(["plan: ", pn, " of ", n, " planned after ", st.get("tRounds"), " rip-up rounds, ", st.get("tGiveUp").length(), " gave up in ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s (strict failed after rip ", st.get("tG1"), ", of which site did not fit ", st.get("tG3"), "; relaxed found no path ", st.get("tG2"), ")"]));
+            st.get("log").add(J(["check after plan ", Topo.mlCheck(st.get("tML"))]));
+            if (st.get("opts").get("drcLog") == true) {
+                un9 = [];
+                k9 = 0;
+                while (k9 < n) { if (st.get("tOk").get(k9) != true) { c9 = st.get("q").get(k9); un9.add(J([c9.get("net"), " ", c9.get("pa"), "->", c9.get("pb"), " len ", Mx.fmt(c9.get("len"), 1)])); } k9++; }
+                st.get("log").add(J(["unplanned: ", Json.encode(un9)]));
+            }
+            if (st.get("opts").get("negotiate") == true) { negPlan(d, st, n); }
+            st.set("phase", "trefine");
+            st.set("tPass", 0);
+            if (st.get("tRepairing") == true) {
+                // everything is drawn again from the plans (the re-plan may have moved any connection)
+                st.set("phase", "tdetail");
+                st.set("tpos", 0);
+                st.set("tLeft", []);
+                k9 = 0;
+                while (k9 < n) { st.get("tLaid").set(k9, false); k9++; }
+                AutoRoute.restore(d, st.get("tBase"));
+                Sync.afterBoard(d);
+                Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+                reserveSites(d, st);
+            }
+        }
+        return 0.4;
+    }
+    if (ph == "trefine") {
+        tbl = st.get("tbl");
+        wv = ((2.0 * Drc.lookup(tbl, "c", "")) + Drc.lookup(tbl, "w", ""));
+        wv = (wv + Drc.lookup(tbl, "v", ""));
+        worth = (d.get("layers") * wv);
+        Topo.mlSetWeight(st.get("tML"), 1.0);
+        Topo.mlSetCap(st.get("tML"), 0);
+        if ((st.get("tPass") == 0) and (st.get("opts").get("untangle") == true)) {
+            uw = 1.0;
+            uw = uwEnv();
+            ut = Topo.mlUntangle(st.get("tML"), (worth * uw), [1.0, 1.25, 12, 4.0, 4.0]);
+            st.get("log").add(J(["untangle: ", ut, " detours undone, check ", Topo.mlCheck(st.get("tML")), " ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+        }
+        mv = Topo.mlRefine(st.get("tML"), worth, 0.01, [8.0, 30.0]);
+        st.set("tPass", (st.get("tPass") + 1));
+        st.get("log").add(J(["refine pass ", st.get("tPass"), ": ", mv, " connections shorter, check ", Topo.mlCheck(st.get("tML")), " ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+        st.set("liveMsg", J(["shortening detours, pass ", st.get("tPass"), " (", mv, " moved)"]));
+        showPlan(d, st);
+        if ((mv == 0) or (st.get("tPass") >= 3)) {
+            st.set("phase", "tdetail");
+            st.set("tpos", 0);
+            AutoRoute.restore(d, st.get("tBase"));
+            Sync.afterBoard(d);
+            Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+            reserveSites(d, st);
+        }
+        return 0.45;
+    }
+    if (ph == "tdetail") {
+        // the obstacle map is rebuilt from the design (the live checks of the editor do it between slices): put the planned vias back
+        Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+        reserveSites(d, st);
+        if ((st.get("tpos") == 0) and (st.get("tDetRound") != st.get("tRepair"))) {
+            // what could not be drawn in an earlier round is drawn first, while its pad exits are still open
+            st.set("tDetRound", st.get("tRepair"));
+            ord9 = [];
+            k9 = 0;
+            while (k9 < n) { if (st.get("tEver").get(k9) == true) { ord9.add(k9); } k9++; }
+            k9 = 0;
+            while (k9 < n) { if (st.get("tEver").get(k9) != true) { ord9.add(k9); } k9++; }
+            dm = Sys.env("EEDA_DETORD");
+            if ((not empty(dm)) and (st.get("tRepair") == 0)) {
+                // first round order by length (experiment): long = longest first, short = shortest first
+                ord9 = [];
+                k9 = 0;
+                while (k9 < n) { ord9.add(k9); k9++; }
+                a9 = 0;
+                while (a9 < n) {
+                    b9 = a9;
+                    k9 = (a9 + 1);
+                    while (k9 < n) {
+                        l1 = st.get("q").get(ord9.get(k9)).get("len");
+                        l2 = st.get("q").get(ord9.get(b9)).get("len");
+                        if (((dm == "long") and (l1 > l2)) or ((dm == "short") and (l1 < l2))) { b9 = k9; }
+                        k9++;
+                    }
+                    t9 = ord9.get(a9); ord9.set(a9, ord9.get(b9)); ord9.set(b9, t9);
+                    a9++;
+                }
+            }
+            if (not empty(Sys.env("EEDA_NODETFIRST"))) { ord9 = []; k9 = 0; while (k9 < n) { ord9.add(k9); k9++; } }
+            st.set("tDetOrd", ord9);
+        }
+        while (((Host.ticks() - t0) < ms) and (st.get("tpos") < n)) {
+            ci = st.get("tDetOrd").get(st.get("tpos"));
+            st.set("tpos", (st.get("tpos") + 1));
+            if ((st.get("tOk").get(ci) == true) and (st.get("tLaid").get(ci) != true)) {
+                if (detailOne(d, st, ci)) { st.set("routed", (st.get("routed") + 1)); st.get("tLaid").set(ci, true); } else {
+                    st.get("tLeft").add(ci);
+                    st.get("tEver").set(ci, true);
+                    st.set("tDetFail", (st.get("tDetFail") + 1));
+                    if (st.get("tDetFail") < 6) { cc = st.get("q").get(ci); pcs9 = Topo.mlPieces(st.get("tML"), ci); st.get("log").add(J(["detail failed: ", cc.get("net"), " ", Mx.fmt(cc.get("ax"), 2), ",", Mx.fmt(cc.get("ay"), 2), " -> ", Mx.fmt(cc.get("bx"), 2), ",", Mx.fmt(cc.get("by"), 2), " pieces ", (pcs9.length() - 1), " gates ", ((pcs9.get(0).length() - 1) / 4)])); }
+                }
+            } else { if (st.get("tLaid").get(ci) != true) { st.get("tLeft").add(ci); } }
+        }
+        st.set("liveMsg", J(["routing planned corridors ", st.get("tpos"), " of ", n]));
+        Doc.touch(d);
+        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
+            // design-rule feedback (WeaveEngine 13.2): where the geometry could not be drawn, the capacity estimate was too high; lower it there, plan those again
+            nrep = 0;
+            if (st.get("tRepair") < repMax()) {
+                for ci in st.get("tLeft") {
+                    if (st.get("tOk").get(ci) == true) {
+                        at = st.get("tBadAt").get(ci);
+                        if (at.length() == 2) { Topo.mlPenalise(st.get("tML"), ci, at.get(0), at.get(1)); }
+                        Topo.mlRip(st.get("tML"), ci);
+                        st.get("tOk").set(ci, false);
+                        st.get("tFail").add(ci);
+                        nrep++;
+                    }
+                }
+            }
+            if (nrep > 0) {
+                st.set("tRepair", (st.get("tRepair") + 1));
+                st.set("tRounds", 0);
+                st.set("tGiveUp", []);
+                st.set("tRepairing", true);
+                st.get("log").add(J(["repair round ", st.get("tRepair"), ": ", nrep, " connections re-planned around where they could not be drawn, ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+                st.set("phase", "trip");
+            } else { st.set("phase", "tleft"); }
+        }
+        return (0.4 + (0.5 * (st.get("tpos") / Math.max(n, 1))));
+    }
+    if (ph == "tleft") {
+        Sync.afterBoard(d);
+        Drc.buildObs(d, st.get("oid"), st.get("tbl"));
+        for ci in st.get("tLeft") {
+            c = st.get("q").get(ci);
+            st.set("who", "leftover-astar");
+            if (AutoRoute.routeOne(d, st, c)) { st.set("routed", (st.get("routed") + 1)); }
+        }
+        Sync.afterBoard(d);
+        st.set("failed", []);
+        seen = {};
+        for r in Rats.compute(d) { nm = Net.netName(d, r.get(4)); if (not seen.has(nm)) { seen.set(nm, true); if (not ((st.get("opts").get("latePlane") == true) and AutoRoute.inAnyZone(d, nm))) { st.get("failed").add(nm); } } }
+        AutoRoute.drcLog(d, st, "after topological detail");
+        st.get("log").add(J(["topological: ", (n - st.get("tLeft").length()), " of ", n, " connections laid from the plan, ", st.get("tLeft").length(), " left to the A* router, check ", Topo.mlCheck(st.get("tML")), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"]));
+        Topo.mlFree(st.get("tML"));
+        for h in st.get("tH") { Topo.free(h); }
+        st.set("phase", "");
+        st.set("i", st.get("n"));
+        return 0.95;
+    }
+    p9 = AutoRoute.step(d, st, ms);
+    if (p9 >= 1.0) { if (pfNext(d, st)) { return 0.05; } }
+    return p9;
+}
+
+
+// ---- scope API (what the editor and the bench call) ---------------------------------------------------------------------------
+// scope: {"mode": "all" | "unrouted" | "nets" | "conn", "nets": [...], "conn": k}, see AutoRoute.begin. Existing copper is an obstacle in every mode.
+fn begin(d: Data, u: Data, scope: Data, opts: Data) -> Data {
+    AutoRoute.ripScope(d, scope);
+    opts.set("fixedNames", AutoRoute.fixedNames(d, opts));
+    return init(d, u, preset(AutoRoute.scopeOpts(scope, opts)));
+}
+
+// blocking run (tests, command line), with the second pass the editor makes for what a first pass leaves open
+fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
+    st = begin(d, u, scope, opts);
+    while (step(d, st, 400.0) < 1.0) { }
+    pass = 1;
+    while ((pass < 2) and (Rats.compute(d).length() > 0)) {
+        Hm.free(st.get("tbl"));
+        st = init(d, u, preset(AutoRoute.scopeOpts(scope, opts)));
+        while (step(d, st, 400.0) < 1.0) { }
+        pass++;
+    }
+    return st;
+}

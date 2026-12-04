@@ -1,0 +1,51 @@
+// Planar map of one layer for the topological router (native/topo.cpp).
+native class Topo;
+
+fn create() -> Data;
+fn free(h: Data) -> Data;
+fn addPoly(h: Data, kind: Data, net: Data, pts: List) -> Data;
+fn build(h: Data) -> List;
+fn check(h: Data) -> List;
+fn prepare(h: Data, pitch: Data) -> List;
+fn route(h: Data, wid: Data, startPoly: Data, goalPoly: Data, tx: Data, ty: Data, relaxed: Data, params: List) -> List;
+fn rip(h: Data, wid: Data) -> Data;
+fn gates(h: Data, wid: Data) -> List;
+fn terminals(h: Data, poly: Data) -> Data;
+fn checkState(h: Data) -> List;
+
+// multi-layer planning with via sites (one Topo per layer)
+fn mlCreate(handles: List) -> Data;
+fn mlFree(ml: Data) -> Data;
+fn mlAddSite(ml: Data, x: Data, y: Data) -> Data;
+fn mlBuild(ml: Data, pitch: Data, rho: Data, viaCost: Data, clr: Data, wid: Data) -> List;
+fn mlRoute(ml: Data, ci: Data, net: Data, sp: List, gp: List, tx: Data, ty: Data, mode: Data, params: List, maxVias: Data) -> List;
+fn mlRip(ml: Data, ci: Data) -> Data;
+fn mlPieces(ml: Data, ci: Data) -> List;
+fn mlCheck(ml: Data) -> List;
+fn mlSeed(ml: Data, spacing: Data, margin: Data, edgeMargin: Data) -> Data;
+fn mlRefine(ml: Data, worth: Data, margin: Data, params: List) -> Data;
+fn mlRegret(ml: Data, ci: Data, net: Data, sp: List, gp: List, tx: Data, ty: Data, alpha: Data, maxVias: Data) -> Data;
+fn mlP1Init(ml: Data, par: List) -> Data;
+fn mlP1Add(ml: Data, ci: Data, net: Data, sp: List, gp: List, sx: Data, sy: Data, tx: Data, ty: Data) -> Data;
+fn mlP1Prep(ml: Data, ci: Data) -> Data;
+fn mlP1Gen(ml: Data, ci: Data) -> Data;
+fn mlP1Select(ml: Data) -> List;
+fn mlP1Next(ml: Data) -> Data;
+fn mlP1Pending(ml: Data, ci: Data) -> Data;
+fn mlP1Skip(ml: Data, ci: Data) -> Data;
+fn mlP1Place(ml: Data, ci: Data, maxVias: Data) -> List;
+fn mlP1Stats(ml: Data) -> List;
+fn mlDeclare(ml: Data, ci: Data, net: Data, sp: List, gp: List, tx: Data, ty: Data) -> Data;
+fn mlHas(ml: Data, ci: Data) -> Data;
+fn mlNegotiate(ml: Data, worth: Data, params: List) -> Data;
+fn mlSetRelaxHard(ml: Data, v: Data) -> Data;
+fn mlSetAlt(ml: Data, altStarts: List, altGoals: List) -> Data;
+fn mlEnds(ml: Data, ci: Data) -> List;
+fn mlUntangle(ml: Data, worth: Data, params: List) -> Data;
+fn mlTrace(ml: Data, ci: Data, piece: Data, sx: Data, sy: Data, gx: Data, gy: Data, w: Data, clr: Data, extra: Data) -> List;
+fn mlSetWeight(ml: Data, w: Data);
+fn mlStats() -> List;
+fn mlSetCap(ml: Data, n: Data);
+fn mlPenalise(ml: Data, ci: Data, x: Data, y: Data) -> Int;
+fn mlSetWidth(ml: Data, ci: Data, w: Data);
+fn setEdgeClr(c: Data);

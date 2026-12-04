@@ -1,0 +1,31 @@
+class Bench;
+use Host;
+use Obs;
+use AutoRoute;
+use TopoRoute;
+use Score;
+
+// eeda-topo bench: route a board with the topological router and print one RESULT line (score 0-100, see docs/scoring.md).
+//   bench BOARD.kicad_pcb|.kicad_pro [--mode all|unrouted|half|nets:A,B|conn:NET#k|measure:FILE] [--baseline FILE] [--ses FILE] [--out FILE]
+//         [--classic] [--portfolio N] [--astar]
+//   --classic      the old settings (planes routed as traces, no through, no negotiation) instead of the preset
+//   --portfolio N  up to N further variants are raced one after another while connections stay open (default 2, 0 = one variant)
+//   --astar        route with the A* router instead (what the topological router falls back to inside)
+
+fn main() {
+    a = Sys.args();
+    ctx = Score.setup(a);
+    if (ctx.get("done") == true) { return 0.0; }
+    opts = {"order": "short", "drcLog": false, "negIters": 30, "negMs": 1500};
+    if (Score.flag(a, "--classic")) { opts.set("classic", true); }
+    pf = Score.toI(Score.arg(a, "--portfolio", "2"), 2);
+    if (pf > 0) { opts.set("portfolio", true); opts.set("pfMax", pf); } else { opts.set("portfolio", false); }
+    if (Score.flag(a, "--astar")) {
+        AutoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts);
+        Score.finish(ctx, "astar", {});
+    } else {
+        TopoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts);
+        Score.finish(ctx, "topo", {});
+    }
+    return 0.0;
+}

@@ -1,0 +1,10 @@
+std c++17
+inc core/third_party/Clipper2/CPP/Clipper2Lib/include
+inc core/third_party
+src core/third_party/Clipper2/CPP/Clipper2Lib/src/clipper.engine.cpp
+src core/third_party/Clipper2/CPP/Clipper2Lib/src/clipper.offset.cpp
+src core/third_party/Clipper2/CPP/Clipper2Lib/src/clipper.rectclip.cpp
+src core/native/eda_native.cpp
+src core/native/pour.cpp
+src core/native/place.cpp
+lib -lz

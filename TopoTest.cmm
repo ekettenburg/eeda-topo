@@ -1,0 +1,89 @@
+class TopoTest;
+use Topo;
+use Mx;
+use Host;
+
+fn J(items: List) -> String {
+    s = "";
+    for it in items { s = (s + ("" + it)); }
+    return s;
+}
+
+fn say(ok: Bool, name: String) {
+    if (ok) { Console.println(("PASS  " + name)); } else { Console.println(("FAIL  " + name)); }
+}
+
+fn main() {
+    h = Topo.create();
+    // board outline 100 x 80, a grid of pads (1.2 x 0.8 mm) 2 mm apart
+    Topo.addPoly(h, 1, -1, [0.0, 0.0, 100.0, 0.0, 100.0, 80.0, 0.0, 80.0]);
+    n = 0;
+    ix = 0;
+    while (ix < 40) {
+        iy = 0;
+        while (iy < 30) {
+            x = (5.0 + (ix * 2.0));
+            y = (5.0 + (iy * 2.0));
+            Topo.addPoly(h, 2, n, [(x - 0.6), (y - 0.4), (x + 0.6), (y - 0.4), (x + 0.6), (y + 0.4), (x - 0.6), (y + 0.4)]);
+            n++;
+            iy++;
+        }
+        ix++;
+    }
+    t0 = Host.ticks();
+    r = Topo.build(h);
+    ms = (Host.ticks() - t0);
+    Console.println(J(["vertices ", r.get(0), " triangles ", r.get(1), " free ", r.get(2), " dropped ", r.get(3), " ms ", Mx.fmt(ms, 1)]));
+    c = Topo.check(h);
+    say((c.get(0) == 0), "adjacency consistent");
+    say((c.get(1) == 0), "all triangles counter-clockwise");
+    say((c.get(2) == 0), "every obstacle edge is a triangulation edge");
+    say((r.get(3) == 0), "no constraint dropped");
+    // pads: 1200 * 4 + 4 = 4804 vertices; free space = triangles outside the pads
+    say((r.get(2) > 4000), "free triangles found");
+    // topological routing: random pad pairs through the field
+    pr = Topo.prepare(h, 0.5);
+    say((pr.get(0) > 1000), "gates built");
+    r1 = Topo.route(h, 900, 1, 2, 5.0, 7.0, 0, [8.0, 30.0, 0.3]);
+    Console.println(J(["adjacent pads: ok ", r1.get(0), " gates ", r1.get(2), " terminals ", Topo.terminals(h, 1)]));
+    r1 = Topo.route(h, 901, 1, 400, 45.0, 25.0, 0, [8.0, 30.0, 0.3]);
+    Console.println(J(["far pads: ok ", r1.get(0), " gates ", r1.get(2)]));
+    rng = 12345;
+    okc = 0;
+    firstBad = -1;
+    tries = 300;
+    t1 = Host.ticks();
+    k = 0;
+    while (k < tries) {
+        rng = ((rng * 1103515245) + 12345) % 2147483648;
+        a = (rng % 1200);
+        rng = ((rng * 1103515245) + 12345) % 2147483648;
+        b = (a + ((((rng % 9) - 4) * 30) + (((rng / 16) % 9) - 4)));
+        if ((a != b) and ((b >= 0) and (b < 1200))) {
+            ax = (5.0 + ((a / 30) * 2.0));
+            ay = (5.0 + ((a % 30) * 2.0));
+            bx = (5.0 + ((b / 30) * 2.0));
+            by = (5.0 + ((b % 30) * 2.0));
+            res = Topo.route(h, k, (a + 1), (b + 1), bx, by, 0, [8.0, 30.0, 0.3]);
+            if (res.get(0) == 1) {
+                okc++;
+                cc = Topo.checkState(h);
+                if ((cc.get(0) > 0) and (firstBad < 0)) { firstBad = k; }
+            }
+        }
+        k++;
+    }
+    ms2 = (Host.ticks() - t1);
+    cs = Topo.checkState(h);
+    Console.println(J(["routed ", okc, " of ", tries, " in ", Mx.fmt(ms2, 1), " ms"]));
+    Console.println(("first invariant violation at wire " + firstBad));
+    say((okc > 150), "most connections found a topological route");
+    say((cs.get(0) == 0), ("corner invariant holds (" + (cs.get(0) + " violations)")));
+    say((cs.get(1) == 0), ("no gate over capacity (" + (cs.get(1) + ")")));
+    // rip all and check the state is empty again
+    k = 0;
+    while (k < tries) { Topo.rip(h, k); k++; }
+    cs = Topo.checkState(h);
+    say((cs.get(0) == 0), "state consistent after ripping everything");
+    Topo.free(h);
+}

@@ -1,0 +1,11 @@
+[submodule "router"]
+	path = router
+	url = https://github.com/ekettenburg/eeda-router
+	branch = claude/cmm-eda-tool-630f2m
+[submodule "reference/WeaveEngine"]
+	path = reference/WeaveEngine
+	url = https://github.com/c28ba/WeaveEngine.git
+[submodule "reference/freerouting"]
+	path = reference/freerouting
+	url = https://github.com/freerouting/freerouting.git
+	shallow = true
