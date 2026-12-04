@@ -3,6 +3,7 @@
 Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md when a number changes.
 
 ## Quality (score)
+- [ ] latest: mean 91.9 (docs/results.md): coldfire 20 open (339 vias), hackrf-one 6 open (738 vias), lily58-pro and pic complete; counts include plane joins
 - [ ] coldfire: 2 signal opens left (DDAT0, AN6) and plane pads still open; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
 - [ ] hackrf-one: 4 signal opens and clearance DRC (13); WeaveEngine completes 545/545
 - [ ] vias: lily58-pro 95-137 vs WeaveEngine 95; coldfire ~181 vs 189 (fine); hackrf ~380 reference

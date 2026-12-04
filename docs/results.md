@@ -1,0 +1,22 @@
+# Results
+
+2026-12-04, `scripts/run-parallel.sh`, mode all, eeda-topo (default preset, portfolio 2)
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs   
+coldfire          all             86.2    458      478     20     339    7239.3    0      100    513.7  
+hackrf-one        all             89.4    947      953     6      738    6754.1    0      100    827.4  
+lily58-pro        all             97      311      311     0      137    3624.5    0      100    28.1   
+pic-programmer    all             95      86       86      0      5      1421.7    0      100    0.8    
+mean score 91.9 over 4 run(s)
+```
+
+Same boards with the A* router alone: see eeda-router/docs/results.md (mean 91.8; coldfire 19 open / 355 vias, hackrf-one 14 open / 723 vias, 123 s / 116 s).
+
+Notes
+* `total` counts every connection the eeda ratsnest has on the bare board, plane (pour) pads included (coldfire 478, hackrf-one 953), while WeaveEngine's
+  own report counts 313 / 545 signal connections and leaves 62 / 55 plane pads unjoined. A run with a few open connections is therefore not
+  directly comparable to "313/313"; the open ones here are mostly plane joins. Signal-only opens are in each run's log.
+* Baselines (WeaveEngine, no teardrops): pic-programmer 86 conn / 0 vias / 1440 mm; lily58-pro 311 / 95 / 4686 mm; coldfire 313 / 189 / 7932 mm (820 s);
+  hackrf-one 545 / 380 / 7103 mm (1148 s). No hand-routed baselines yet. The bonus only applies when a board is fully routed (pic, lily).
+* Machine: 4 cores, the runs above used `-j 4` (A*) and `-j 2` (topo). Times include the topo portfolio (2 extra variants while open).
