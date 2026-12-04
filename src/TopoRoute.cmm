@@ -43,6 +43,50 @@ fn pfVariant(base: Data, k: Int) -> Data {
     return o;
 }
 
+// quality variants: raced after a variant that completed the board (no open signal connection), to save vias and copper.
+// A dearer via is the strongest lever; Phase 1 (global candidate selection) finds the planar solutions on simple boards.
+fn pfQVariant(base: Data, k: Int) -> Data {
+    o = {};
+    for key in base.keys() { o.set(key, base.get(key)); }
+    if (k == 1) { o.set("viaCost", 20.0); }
+    if (k == 2) { o.set("phase1", true); o.set("viaCost", 20.0); }
+    if (k == 3) { o.set("viaCost", 40.0); }
+    if (k == 4) { o.set("phase1", true); }
+    if (k == 5) { o.set("viaCost", 12.0); }
+    if (k == 6) { o.set("viaCost", 30.0); o.set("hw", 1.25); }
+    return o;
+}
+
+// natural logarithm (cmm's Math has none): x = m * 2^k with m in [1, 2), then the atanh series
+fn lnf(x: Float) -> Float {
+    if (x <= 0.0) { return -1000.0; }
+    k = 0;
+    m = x;
+    while (m >= 2.0) { m = (m / 2.0); k++; }
+    while (m < 1.0) { m = (m * 2.0); k = (k - 1); }
+    y = ((m - 1.0) / (m + 1.0));
+    y2 = (y * y);
+    s = 0.0;
+    t = y;
+    j = 1;
+    while (j < 40) { s = (s + (t / j)); t = (t * y2); j = (j + 2); }
+    return ((k * 0.6931471805599453) + (2.0 * s));
+}
+
+fn pfQCount() -> Int { return 6; }
+
+// design-rule messages that involve a track or a via (as the bench counts them)
+fn drcCount(d: Data, st: Data) -> Int {
+    tbl = st.get("tbl");
+    Drc.buildObs(d, st.get("oid"), tbl);
+    n = 0;
+    for e in Drc.check(d, st.get("oid"), tbl) {
+        mm = ("" + e.get("msg"));
+        if ((mm.indexOf("track") >= 0) or (mm.indexOf("via") >= 0)) { n++; }
+    }
+    return n;
+}
+
 // The settings the topological router runs with unless the caller says otherwise ("classic": true switches the preset off):
 // pour nets are joined after the signals (latePlane), a connection may start from any pad already joined to its net (through),
 // searches may bend the hard rules (relaxFree), what the strict planner gives up is negotiated (negotiate).
@@ -68,20 +112,38 @@ fn pfNext(d: Data, st: Data) -> Bool {
     for r9 in rr { if (AutoRoute.inAnyZone(d, Net.netName(d, r9.get(4)))) { plane++; } }
     tl = 0.0;
     for t in d.get("tracks") { tl = (tl + Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"))); }
-    sc = (((((open - plane) * 1000000.0) + (plane * 100000.0)) + (d.get("vias").length() * 3.0)) + tl);
+    nvia = d.get("vias").length();
     idx = st.get("pfIdx");
-    st.get("log").add(J(["portfolio variant ", idx, ": open ", open, " (plane ", plane, ")", " vias ", d.get("vias").length(), " length ", Mx.fmt(tl, 1), " score ", Mx.fmt(sc, 1)]));
+    // complete (no open signal): vias and length weigh as the score weighs them (relative to each other: log), a DRC message is worse than any of them
+    drc = 0;
+    if ((open - plane) == 0) { drc = drcCount(d, st); }
+    sc = (((((open - plane) * 1000000.0) + (plane * 100000.0)) + (drc * 10000.0)) + (1000.0 * (lnf((nvia + 1.0)) + lnf(Math.max(tl, 1.0)))));
+    st.get("log").add(J(["portfolio variant ", idx, st.get("pfTag"), ": open ", open, " (plane ", plane, ")", " vias ", nvia, " length ", Mx.fmt(tl, 1), " drc ", drc, " score ", Mx.fmt(sc, 1), " at ", Mx.fmt(((Host.ticks() - st.get("pfT0")) / 1000.0), 1), " s"]));
     if (sc < st.get("pfScore")) { st.set("pfScore", sc); st.set("pfBest", AutoRoute.snapshot(d)); }
     nv = 2;
     if (not empty(base.get("pfMax"))) { nv = base.get("pfMax"); }
-    if (((open - plane) == 0) or (idx >= nv)) {
+    // quality mode: the first variant routed every signal; the others are raced for fewer vias and less copper, within a time budget
+    if ((idx == 0) and (((open - plane) == 0) and (base.get("pfQuality") != "off"))) { st.set("pfQ", true); }
+    qmode = (st.get("pfQ") == true);
+    more = (((open - plane) > 0) and (idx < nv));
+    if (qmode) {
+        qb = 600.0;
+        if (not empty(base.get("pfQSecs"))) { qb = base.get("pfQSecs"); }
+        el = ((Host.ticks() - st.get("pfT0")) / 1000.0);
+        // the next variant is started only if it is likely to end within the budget (the variants take about as long as the first)
+        more = ((idx < pfQCount()) and ((el + st.get("pfT1")) < qb));
+    }
+    if (not more) {
         if (sc > st.get("pfScore")) { AutoRoute.restore(d, st.get("pfBest")); Sync.afterBoard(d); Zones.fillAll(d); st.get("log").add("portfolio: kept the best variant"); }
         return false;
     }
+    if (idx == 0) { st.set("pfT1", ((Host.ticks() - st.get("pfT0")) / 1000.0)); }
     log = st.get("log");
     best = st.get("pfBest");
     score = st.get("pfScore");
     pb = st.get("pfBase");
+    t0 = st.get("pfT0");
+    t1 = st.get("pfT1");
     u = {"obs": Obs.create()};
     pff = st.get("pfFill");
     AutoRoute.restore(d, pb);
@@ -90,14 +152,24 @@ fn pfNext(d: Data, st: Data) -> Bool {
     d.set("fillRev", -1);
     Sync.afterBoard(d);
     o2 = pfVariant(base, (idx + 1));
+    tag = "";
+    if (qmode) { o2 = pfQVariant(base, (idx + 1)); tag = " (quality)"; }
     st2 = init(d, u, o2);
+    for ln in st2.get("log") { log.add(ln); }
+    // the state of the finished variant must not leak into the next one (tRepairing, tNet, tNarrowed, ... are only set when needed)
+    nothing = st2.get("pfNoSuchKey");
+    for key in st.keys() { if (not st2.has(key)) { st.set(key, nothing); } }
     for key in st2.keys() { st.set(key, st2.get(key)); }
     st.set("log", log);
     st.set("pfBest", best);
     st.set("pfScore", score);
     st.set("pfIdx", (idx + 1));
     st.set("pfOpts", base);
-    log.add(J(["portfolio: routing again with variant ", (idx + 1)]));
+    st.set("pfT0", t0);
+    st.set("pfT1", t1);
+    st.set("pfQ", qmode);
+    st.set("pfTag", tag);
+    log.add(J(["portfolio: routing again with variant ", (idx + 1), tag]));
     return true;
 }
 
@@ -118,11 +190,13 @@ fn padPoly(p: Data, pad: Data) -> List {
     pts = [];
     local = [[(0.0 - hw), (0.0 - hh)], [hw, (0.0 - hh)], [hw, hh], [(0.0 - hw), hh]];
     if (pad.get("shape") == "circle") {
+        // circumscribed 12-gon (the inscribed one is up to 3.4 % of the radius inside the real pad: vias were placed too close)
         local = [];
+        rc = (hw / Geo.cosd(15.0));
         k = 0;
         while (k < 12) {
             ang = ((k * 30.0) + 15.0);
-            local.add([(hw * Geo.cosd(ang)), (hw * Geo.sind(ang))]);
+            local.add([(rc * Geo.cosd(ang)), (rc * Geo.sind(ang))]);
             k++;
         }
     }
@@ -145,6 +219,10 @@ fn init(d: Data, u: Data, opts: Data) -> Data {
     st.set("pfScore", 1000000000000.0);
     st.set("pfBest", {});
     st.set("pfOpts", opts);
+    st.set("pfT0", Host.ticks());
+    st.set("pfT1", 0.0);
+    st.set("pfQ", false);
+    st.set("pfTag", "");
     st.set("topo", true);
     st.set("phase", "tbuild");
     st.set("tn", st.get("q").length());
@@ -244,7 +322,9 @@ fn build(d: Data, st: Data) {
     spc = ((viaD + clr) * 1.6);
     if (not empty(st.get("opts").get("siteSpacing"))) { if (st.get("opts").get("siteSpacing") > 0.0) { spc = st.get("opts").get("siteSpacing"); } }
     vr = ((viaD / 2.0) + clr);
-    ns = Topo.mlSeed(ml, spc, (vr + 0.02), (vr + 0.1));
+    // edge margin: the DRC draws the outline as a 0.1 mm line and wants the edge clearance from it
+    em = Math.max((vr + 0.1), (((viaD / 2.0) + Math.max(clr, d.get("rules").get("edge"))) + 0.08));
+    ns = Topo.mlSeed(ml, spc, (vr + 0.02), em);
     st.set("negInc", true);
     if (not empty(st.get("opts").get("negInc"))) { st.set("negInc", st.get("opts").get("negInc")); }
     vcost = 6.0;
@@ -267,8 +347,9 @@ fn capsule(x1: Float, y1: Float, x2: Float, y2: Float, r: Float) -> List {
     l = Math.sqrt(((dx * dx) + (dy * dy)));
     if (l < 0.001) {
         pts = [];
+        rc = (r / Geo.cosd(22.5));
         k = 0;
-        while (k < 8) { a = ((k * 45.0) + 22.5); pts.add((x1 + (r * Geo.cosd(a)))); pts.add((y1 + (r * Geo.sind(a)))); k++; }
+        while (k < 8) { a = ((k * 45.0) + 22.5); pts.add((x1 + (rc * Geo.cosd(a)))); pts.add((y1 + (rc * Geo.sind(a)))); k++; }
         return pts;
     }
     ux = (dx / l);
@@ -352,7 +433,7 @@ fn padKey(p: List, x: Float, y: Float) -> String { return J([p.get(0), ":", p.ge
 // Components are worked out from the planned connections of the net; returns [altStarts, altGoals, startInfo, goalInfo] (rows [raw poly per layer]; info [pad, x, y]) or null when both ends are already joined
 fn throughSets(d: Data, st: Data, ci: Int) -> List {
     c = st.get("q").get(ci);
-    if (not st.has("tNet")) {
+    if (empty(st.get("tNet"))) {
         nm = {};
         i = 0;
         while (i < st.get("tn")) {
@@ -1073,6 +1154,15 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
             if (AutoRoute.routeOne(d, st, c)) { st.set("routed", (st.get("routed") + 1)); }
         }
         Sync.afterBoard(d);
+        // what the A* could not add around the topological copper: rip-up and re-route on this board first, so the negotiated A* (which may
+        // re-route the whole board from scratch, with many more vias) only gets what is still open after that
+        if ((st.get("opts").get("noLeftRip") != true) and (AutoRoute.openRats(d, st).length() > 0)) {
+            st.set("who", "leftover-ripup");
+            no0 = AutoRoute.openRats(d, st).length();
+            AutoRoute.ripup(d, st);
+            Sync.afterBoard(d);
+            st.get("log").add(J(["leftover rip-up: ", no0, " open before, ", AutoRoute.openRats(d, st).length(), " after"]));
+        }
         st.set("failed", []);
         seen = {};
         for r in Rats.compute(d) { nm = Net.netName(d, r.get(4)); if (not seen.has(nm)) { seen.set(nm, true); if (not ((st.get("opts").get("latePlane") == true) and AutoRoute.inAnyZone(d, nm))) { st.get("failed").add(nm); } } }

@@ -20,11 +20,14 @@ fn main() {
     if (Score.flag(a, "--classic")) { opts.set("classic", true); }
     pf = Score.toI(Score.arg(a, "--portfolio", "2"), 2);
     if (pf > 0) { opts.set("portfolio", true); opts.set("pfMax", pf); } else { opts.set("portfolio", false); }
+    eo = Sys.env("EEDA_TOPO_OPTS");
+    if (not empty(eo)) { ej = Json.decode(eo); for key in ej.keys() { opts.set(key, ej.get(key)); } }
     if (Score.flag(a, "--astar")) {
         AutoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts);
         Score.finish(ctx, "astar", {});
     } else {
-        TopoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts);
+        st = TopoRoute.solve(ctx.get("d"), ctx.get("u"), ctx.get("scope"), opts);
+        if (not empty(Sys.env("EEDA_TOPO_LOG"))) { for ln in st.get("log") { Console.println(("LOG " + ln)); } }
         Score.finish(ctx, "topo", {});
     }
     return 0.0;
