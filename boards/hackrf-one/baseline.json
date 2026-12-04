@@ -1,0 +1,12 @@
+{
+  "weave": {
+    "total": 545,
+    "open": 0,
+    "vias": 380,
+    "length": 7103.4,
+    "complete": true,
+    "source": "WeaveEngine, --no-teardrops --no-ses-arcs, as it reports; length and vias counted from the session",
+    "unjoined_plane_pads": 55,
+    "seconds": 1148.0
+  }
+}
