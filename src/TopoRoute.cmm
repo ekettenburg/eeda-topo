@@ -1702,7 +1702,7 @@ fn ripReroute(d: Data, st: Data) -> Int {
     oid = st.get("oid");
     tbl = st.get("tbl");
     t0 = Host.ticks();
-    cap = 150.0;
+    cap = 300.0;
     if (not empty(st.get("opts").get("rrSecs"))) { cap = st.get("opts").get("rrSecs"); }
     cap = (cap * 1000.0);
     Zones.fillAll(d);
@@ -1724,7 +1724,8 @@ fn ripReroute(d: Data, st: Data) -> Int {
     tried = 0;
     rounds = 0;
     going = true;
-    while (going and ((rounds < 4) and (cur > 0))) {
+    idle = 0;
+    while (going and ((rounds < 6) and (cur > 0))) {
         g = 0;
         for r in Rats.compute(d) {
             if ((Host.ticks() - t0) > cap) { going = false; }
@@ -1773,7 +1774,9 @@ fn ripReroute(d: Data, st: Data) -> Int {
                 }
             }
         }
-        if (g == 0) { going = false; }
+        // a round with no gain still made the nets in the way dearer: one more round may find other detours
+        if (g == 0) { idle++; } else { idle = 0; }
+        if (idle >= 2) { going = false; }
         rounds++;
     }
     st.get("log").add(J(["rip-up and reroute: ", open0, " open before, ", tried, " tried, ", got, " kept, ", cur, " open after, ", Mx.fmt(((Host.ticks() - t0) / 1000.0), 1), " s"]));
