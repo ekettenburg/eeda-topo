@@ -3,7 +3,7 @@
 Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md when a number changes.
 
 ## Quality (score)
-- [ ] latest: mean 96.2 (docs/results.md, 2026-12-05 evening): coldfire complete (384 vias), hackrf-one 2 open (585 vias, 1478 s), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
+- [ ] latest: mean 96.2 / 94.9 over two runs (docs/results.md, 2026-12-05 evening): coldfire 0 / 1 open, hackrf-one 2 / 1 open; make the last connection reliable, lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
 - [ ] coldfire: MCU pads blocked once their neighbours fan out: rip up the neighbours around a blocked pad and renegotiate; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
 - [ ] hackrf-one: 3-6 open (run-to-run variance from time limits) (DBGEN signal + plane joins), DRC 0; 1172 s with the portfolio (limit 1800); WeaveEngine completes 545/545
 - [x] vias: lily58-pro 52 vs WeaveEngine 95 (quality portfolio)
