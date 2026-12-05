@@ -258,6 +258,7 @@ fn init(d: Data, u: Data, opts: Data) -> Data {
     st.set("tTraceBad", 0);
     st.set("tRepaired", 0);
     st.set("tUnexpl", 0);
+    st.set("tCatL", []);
     st.set("tG1", 0);
     st.set("tG2", 0);
     st.set("tG3", 0);
@@ -848,6 +849,12 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
             rr = 0;
             while ((not got) and (rr < 5)) {
                 tp = Topo.mlTrace(st.get("tML"), ci, pk, sx, sy, ex, ey, w, clr, 0.03);
+                if ((tp.length() < 4) and (rr == 0)) {
+                    ng9 = ((pc.length() - 1) / 4);
+                    k9 = J(["notrace gates ", ng9]);
+                    if (ng9 > 3) { k9 = "notrace gates >3"; }
+                    st.get("tCatL").add(k9);
+                }
                 if (tp.length() < 4) { rr = 5; } else {
                     if (st.get("opts").get("noPull") != true) { tp = pull(st.get("oid"), ly, c.get("ni"), tp, (w / 2.0), clr); }
                     nd0 = xd.length();
@@ -865,7 +872,8 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
                         tj = 0;
                         cat = "";
                         while (((tj + 3) < tp.length()) and (cat == "")) {
-                            qq = Obs.query(st.get("oid"), ly, c.get("ni"), tp.get(tj), tp.get((tj + 1)), tp.get((tj + 2)), tp.get((tj + 3)), (w / 2.0), clr, -1);
+                            qq = [];
+                            if (not Obs.free(st.get("oid"), ly, c.get("ni"), tp.get(tj), tp.get((tj + 1)), tp.get((tj + 2)), tp.get((tj + 3)), (w / 2.0), clr, -1)) { qq = Obs.query(st.get("oid"), ly, c.get("ni"), tp.get(tj), tp.get((tj + 1)), tp.get((tj + 2)), tp.get((tj + 3)), (w / 2.0), clr, -1); }
                             if (qq.length() >= 3) {
                                 tg = qq.get(1);
                                 cat = "run";
@@ -878,9 +886,7 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
                             }
                             tj = (tj + 2);
                         }
-                        cs = st.get("tCats");
-                        if (empty(cs)) { cs = {}; st.set("tCats", cs); }
-                        if (cs.has(cat)) { cs.set(cat, (cs.get(cat) + 1)); } else { cs.set(cat, 1); }
+                        st.get("tCatL").add(cat);
                     }
                     if ((not clean) and (xd.length() == nd0)) {
                         rr = 5;
@@ -1017,6 +1023,14 @@ fn hitDiscs(d: Data, st: Data, ly: Int, nm: String, ci: Int, ax: Float, ay: Floa
             if (Geo.ptSeg(v.get("x"), v.get("y"), ax, ay, bx, by) < need) { out.add(v.get("x")); out.add(v.get("y")); out.add((need + 0.02)); }
         }
     }
+}
+
+fn catSummary(l: List) -> String {
+    m = {};
+    for x in l { if (m.has(x)) { m.set(x, (m.get(x) + 1)); } else { m.set(x, 1); } }
+    out = "";
+    for k in m.keys() { out = J([out, k, "=", m.get(k), " "]); }
+    return out;
 }
 
 fn nearestOn(x1: Float, y1: Float, x2: Float, y2: Float, px: Float, py: Float) -> List {
@@ -1274,7 +1288,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         st.set("liveMsg", J(["routing planned corridors ", st.get("tpos"), " of ", n]));
         Doc.touch(d);
         if ((st.get("tpos") >= n) and (not empty(Sys.env("EEDA_TOPO_DBG")))) { Console.println(J(["DBG drc after detail round ", st.get("tRepair"), ": ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
-        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair, ", st.get("tUnexpl"), " unexplained) first hits ", Json.encode(st.get("tCats")), " rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
+        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair, ", st.get("tUnexpl"), " unexplained) first hits ", catSummary(st.get("tCatL")), " rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
             // design-rule feedback (WeaveEngine 13.2): where the geometry could not be drawn, the capacity estimate was too high; lower it there, plan those again
             nrep = 0;
             if (st.get("tRepair") < repMax()) {
@@ -1348,6 +1362,13 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
                 Sync.afterBoard(d);
             }
             if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after rip-up and reroute: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
+            if ((st.get("opts").get("nudgeParts") == true) and (Rats.compute(d).length() > 0)) {
+                if (nudgeParts(d, st) > 0) {
+                    if (st.get("opts").get("noTidy") != true) { tidy(d, st); Sync.afterBoard(d); }
+                    Zones.fillAll(d);
+                    Sync.afterBoard(d);
+                }
+            }
         }
     }
     return p9;
@@ -1414,6 +1435,195 @@ fn rerouteRipped(d: Data, st: Data, before: Data, hist: List, keep: List) {
         Sync.afterBoard(d);
         Drc.buildObs(d, oid, tbl);
     }
+}
+
+// ---- moving parts (option nudgeParts, off by default) -------------------------------------------------------------------------------------------
+// For a connection still open at the end, a small unlocked part at either of its ends (at most 8 pads; not a connector, mounting hole or test
+// point by its reference) is moved by 0.25 to 1 mm in one of 8 directions, where its pads keep 0.25 mm from every other part's pads and stay on
+// the board. Its traces are ripped, it is moved, and its connections and the open one are routed again (the reroute cascade). Kept only when
+// the board then has fewer open connections and no more design-rule messages; else the part and the copper go back. Never a locked part.
+fn movable(d: Data, pi: Int) -> Bool {
+    p = d.get("parts").get(pi);
+    if ((p.get("locked") == true) or (p.get("placed") != true)) { return false; }
+    fp = Doc.libFp(d, p);
+    if (empty(fp.get("pads"))) { return false; }
+    if (fp.get("pads").length() > 8) { return false; }
+    rf = ("" + p.get("ref"));
+    for pre in ["J", "P", "CON", "MH", "H", "TP", "SW", "BT", "X"] {
+        if (rf.indexOf(pre) == 0) {
+            // a prefix followed by a digit (J1, MH2, TP3); "PWR..." and the like are not connectors
+            if (rf.length() > pre.length()) { ch = rf.substring(pre.length(), (pre.length() + 1)); if ("0123456789".indexOf(ch) >= 0) { return false; } }
+        }
+    }
+    return true;
+}
+
+// pad boxes of a part (x0, y0, x1, y1), each pad grown by g
+fn partPadBox(d: Data, pi: Int, g: Float) -> List {
+    p = d.get("parts").get(pi);
+    fp = Doc.libFp(d, p);
+    x0 = 1000000.0;
+    y0 = 1000000.0;
+    x1 = -1000000.0;
+    y1 = -1000000.0;
+    for pad in fp.get("pads") {
+        q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+        hh = Geo.padHalf(p, pad);
+        x0 = Math.min(x0, ((q.get(0) - hh.get(0)) - g));
+        x1 = Math.max(x1, ((q.get(0) + hh.get(0)) + g));
+        y0 = Math.min(y0, ((q.get(1) - hh.get(1)) - g));
+        y1 = Math.max(y1, ((q.get(1) + hh.get(1)) + g));
+    }
+    return [x0, y0, x1, y1];
+}
+
+fn inPoly(pts: List, x: Float, y: Float) -> Bool {
+    n = (pts.length() / 2);
+    inside = false;
+    k = 0;
+    while (k < n) {
+        k2 = ((k + 1) % n);
+        ay = pts.get(((k * 2) + 1));
+        by = pts.get(((k2 * 2) + 1));
+        if ((ay > y) != (by > y)) {
+            ax = pts.get((k * 2));
+            bx = pts.get((k2 * 2));
+            if (x < (ax + (((y - ay) * (bx - ax)) / (by - ay)))) { inside = (not inside); }
+        }
+        k++;
+    }
+    return inside;
+}
+
+// may part pi stand where it is now: its pads 0.25 mm from every other part's pads (both side-aware through the boxes' overlap) and on the board
+fn partFits(d: Data, pi: Int, outline: List) -> Bool {
+    b = partPadBox(d, pi, 0.0);
+    edge = Math.max(0.3, d.get("rules").get("edge"));
+    if (outline.length() >= 6) {
+        for cpt in [[(b.get(0) - edge), (b.get(1) - edge)], [(b.get(2) + edge), (b.get(1) - edge)], [(b.get(0) - edge), (b.get(3) + edge)], [(b.get(2) + edge), (b.get(3) + edge)]] {
+            if (not inPoly(outline, cpt.get(0), cpt.get(1))) { return false; }
+        }
+    }
+    side = d.get("parts").get(pi).get("bside");
+    pj = 0;
+    for q in d.get("parts") {
+        if ((pj != pi) and (q.get("placed") == true)) {
+            fq = Doc.libFp(d, q);
+            if (not empty(fq.get("pads"))) {
+                // through-hole pads are on both sides; an SMD part on the other side does not collide
+                th = false;
+                for pq in fq.get("pads") { if (pq.get("type") != "smd") { th = true; } }
+                if (th or (q.get("bside") == side)) {
+                    o = partPadBox(d, pj, 0.25);
+                    if (not ((((o.get(2) < b.get(0)) or (o.get(0) > b.get(2))) or (o.get(3) < b.get(1))) or (o.get(1) > b.get(3)))) {
+                        // boxes meet: test pad against pad
+                        p = d.get("parts").get(pi);
+                        for pad in Doc.libFp(d, p).get("pads") {
+                            a = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+                            ha = Geo.padHalf(p, pad);
+                            for pq in fq.get("pads") {
+                                c = Geo.fpPt(q, pq.get("x"), pq.get("y"));
+                                hc = Geo.padHalf(q, pq);
+                                if ((Math.abs((a.get(0) - c.get(0))) < ((ha.get(0) + hc.get(0)) + 0.25)) and (Math.abs((a.get(1) - c.get(1))) < ((ha.get(1) + hc.get(1)) + 0.25))) { return false; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pj++;
+    }
+    return true;
+}
+
+fn nudgeParts(d: Data, st: Data) -> Int {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    t0 = Host.ticks();
+    cap = 120000.0;
+    outline = DsnOut.boundary(d);
+    Zones.fillAll(d);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    cur = Rats.compute(d).length();
+    open0 = cur;
+    drc0 = drcCount(d, st);
+    moved = 0;
+    tried = 0;
+    seen = {};
+    for r in Rats.compute(d) {
+        for pe in [r.get(5), r.get(6)] {
+            pi = pe.get(0);
+            if (((Host.ticks() - t0) < cap) and ((not seen.has(J(["p", pi]))) and movable(d, pi))) {
+                seen.set(J(["p", pi]), true);
+                p = d.get("parts").get(pi);
+                bx0 = p.get("bx");
+                by0 = p.get("by");
+                done = false;
+                for dist in [0.25, 0.5, 1.0] {
+                    k = 0;
+                    while ((not done) and (k < 8)) {
+                        ang = (k * 45.0);
+                        p.set("bx", (bx0 + (dist * Geo.cosd(ang))));
+                        p.set("by", (by0 + (dist * Geo.sind(ang))));
+                        if (partFits(d, pi, outline)) {
+                            tried++;
+                            p.set("bx", bx0);
+                            p.set("by", by0);
+                            snap = AutoRoute.snapshot(d);
+                            before = openKeys(d);
+                            // rip the copper on the part's pads, move it, route again
+                            tags = [];
+                            ti = 0;
+                            for t in d.get("tracks") {
+                                for pk in [[t.get("x1"), t.get("y1")], [t.get("x2"), t.get("y2")]] {
+                                    for pd in Doc.libFp(d, p).get("pads") {
+                                        q = Geo.fpPt(p, pd.get("x"), pd.get("y"));
+                                        hh = Geo.padHalf(p, pd);
+                                        if ((Math.abs((pk.get(0) - q.get(0))) <= (hh.get(0) + 0.01)) and (Math.abs((pk.get(1) - q.get(1))) <= (hh.get(1) + 0.01))) { tags.add(Edit.mk(5, ti)); }
+                                    }
+                                }
+                                ti++;
+                            }
+                            AutoRoute.ripCopper(d, tags, AutoRoute.fixedOf(st));
+                            p.set("bx", (bx0 + (dist * Geo.cosd(ang))));
+                            p.set("by", (by0 + (dist * Geo.sind(ang))));
+                            Sync.after(d);
+                            Zones.fillAll(d);
+                            Sync.afterBoard(d);
+                            Drc.buildObs(d, oid, tbl);
+                            // the open connections now (the part's own, as they are after the move) are all routed again
+                            rerouteRipped(d, st, {}, [], []);
+                            Zones.fillAll(d);
+                            Sync.afterBoard(d);
+                            now = Rats.compute(d).length();
+                            drc1 = drcCount(d, st);
+                            if ((now < cur) and (drc1 <= drc0)) {
+                                cur = now;
+                                moved++;
+                                done = true;
+                                st.get("log").add(J(["moved ", p.get("ref"), " by ", dist, " mm at ", ang, " deg: ", now, " open"]));
+                            } else {
+                                p.set("bx", bx0);
+                                p.set("by", by0);
+                                Sync.after(d);
+                                AutoRoute.restore(d, snap);
+                                Zones.fillAll(d);
+                                Sync.afterBoard(d);
+                            }
+                            Drc.buildObs(d, oid, tbl);
+                        } else {
+                            p.set("bx", bx0);
+                            p.set("by", by0);
+                        }
+                        k++;
+                    }
+                }
+            }
+        }
+    }
+    st.get("log").add(J(["move parts: ", open0, " open before, ", tried, " positions tried, ", moved, " parts moved, ", cur, " open after, ", Mx.fmt(((Host.ticks() - t0) / 1000.0), 1), " s"]));
+    return moved;
 }
 
 // open connections of the board as keys (net|pad a|pad b)
