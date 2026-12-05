@@ -860,6 +860,28 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
                         }
                         ti = (ti + 2);
                     }
+                    if ((not clean) and (rr == 0)) {
+                        // what a first taut trace meets, by kind (tags: 5e9 tracks, 6e9 vias, 7e9 pads, 9e9 reserved sites, else copper drawn in this run)
+                        tj = 0;
+                        cat = "";
+                        while (((tj + 3) < tp.length()) and (cat == "")) {
+                            qq = Obs.query(st.get("oid"), ly, c.get("ni"), tp.get(tj), tp.get((tj + 1)), tp.get((tj + 2)), tp.get((tj + 3)), (w / 2.0), clr, -1);
+                            if (qq.length() >= 3) {
+                                tg = qq.get(1);
+                                cat = "run";
+                                if ((tg >= 5000000000) and (tg < 6000000000)) { cat = "track"; }
+                                if ((tg >= 6000000000) and (tg < 7000000000)) { cat = "via"; }
+                                if ((tg >= 7000000000) and (tg < 8000000000)) { cat = "pad"; }
+                                if (tg >= 9000000000) { cat = "site"; }
+                                if (tj == 0) { cat = (cat + "@start"); }
+                                if ((tj + 4) >= tp.length()) { cat = (cat + "@end"); }
+                            }
+                            tj = (tj + 2);
+                        }
+                        cs = st.get("tCats");
+                        if (empty(cs)) { cs = {}; st.set("tCats", cs); }
+                        if (cs.has(cat)) { cs.set(cat, (cs.get(cat) + 1)); } else { cs.set(cat, 1); }
+                    }
                     if ((not clean) and (xd.length() == nd0)) {
                         rr = 5;
                         st.set("tUnexpl", (st.get("tUnexpl") + 1));
@@ -1252,7 +1274,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         st.set("liveMsg", J(["routing planned corridors ", st.get("tpos"), " of ", n]));
         Doc.touch(d);
         if ((st.get("tpos") >= n) and (not empty(Sys.env("EEDA_TOPO_DBG")))) { Console.println(J(["DBG drc after detail round ", st.get("tRepair"), ": ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
-        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair, ", st.get("tUnexpl"), " unexplained) rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
+        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair, ", st.get("tUnexpl"), " unexplained) first hits ", Json.encode(st.get("tCats")), " rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
             // design-rule feedback (WeaveEngine 13.2): where the geometry could not be drawn, the capacity estimate was too high; lower it there, plan those again
             nrep = 0;
             if (st.get("tRepair") < repMax()) {
