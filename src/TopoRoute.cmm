@@ -1347,6 +1347,7 @@ fn planeFanout(d: Data, u: Data, opts: Data) -> String {
     if (not empty(opts.get("pfanFine"))) { fine = opts.get("pfanFine"); }
     placed = 0;
     failed = 0;
+    bent = 0;
     pi = 0;
     for p in d.get("parts") {
         fp = Doc.libFp(d, p);
@@ -1422,7 +1423,51 @@ fn planeFanout(d: Data, u: Data, opts: Data) -> String {
                                 }
                             }
                         }
-                        if (not done) { failed++; }
+                        // dog-leg: out of the pad along its axis to a bend point, then to a via off the line (fine pitch: a straight stub
+                        // passes too close to the via of a neighbouring pin, or the via cannot sit in line with the pin row)
+                        if (not done) {
+                            dirs = [[ux, uy], [(0.0 - ux), (0.0 - uy)]];
+                            for dv in dirs {
+                                j = 0;
+                                while ((not done) and (j < 5)) {
+                                    el = ((half + ((w / 2.0) + clr)) + (j * 0.25));
+                                    ex = (q.get(0) + (el * dv.get(0)));
+                                    ey = (q.get(1) + (el * dv.get(1)));
+                                    if (Obs.free(oid, pl, ni, q.get(0), q.get(1), ex, ey, (w / 2.0), clr, 0)) {
+                                        rk = 0;
+                                        while ((not done) and (rk < 5)) {
+                                            rr = (((viaD / 2.0) + 0.05) + (rk * 0.25));
+                                            k = 0;
+                                            while ((not done) and (k < 16)) {
+                                                ang = (k * 22.5);
+                                                vx = (ex + (rr * Geo.cosd(ang)));
+                                                vy = (ey + (rr * Geo.sind(ang)));
+                                                ok = AutoRoute.inNetZone(d, nm, vx, vy);
+                                                ly = 0;
+                                                while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
+                                                if (ok) { ok = Obs.free(oid, pl, ni, ex, ey, vx, vy, (w / 2.0), clr, 0); }
+                                                if (ok) {
+                                                    AutoRoute.addTracks(d, oid, tbl, pl, [q.get(0), q.get(1), ex, ey, vx, vy], nm, ni, w, clr);
+                                                    d.get("vias").add({"x": vx, "y": vy, "dia": viaD, "drill": viaDr, "net": nm});
+                                                    Obs.addCircle(oid, 2, -1, ni, clr, vx, vy, (viaD / 2.0), 0);
+                                                    Obs.build(oid, 3.0);
+                                                    placed++;
+                                                    bent++;
+                                                    done = true;
+                                                }
+                                                k++;
+                                            }
+                                            rk++;
+                                        }
+                                    }
+                                    j++;
+                                }
+                            }
+                        }
+                        if (not done) {
+                            failed++;
+                            if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG fan-out no place: ", nm, " part ", pi, " pad ", pad.get("num"), " at ", Mx.fmt(q.get(0), 3), ",", Mx.fmt(q.get(1), 3), " w ", pad.get("w"), " h ", pad.get("h"), " via ", viaD, " clr ", clr])); }
+                        }
                     }
                 }
             }
@@ -1431,7 +1476,7 @@ fn planeFanout(d: Data, u: Data, opts: Data) -> String {
     }
     if (placed > 0) { Sync.afterBoard(d); }
     Hm.free(tbl);
-    return J(["plane fan-out: ", placed, " escape vias for fine-pitch pour pads, ", failed, " found no place"]);
+    return J(["plane fan-out: ", placed, " escape vias for fine-pitch pour pads (", bent, " with a bend), ", failed, " found no place"]);
 }
 
 // Track tidy, run after the A* phases. The core's connectivity (Sync.retag, Rats) tests a track end against a pad's bounding rectangle,
