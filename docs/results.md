@@ -1,5 +1,19 @@
 # Results
 
+2026-12-05 (later), `scripts/run-parallel.sh -j 2`, mode all: plane fan-out with a dog-leg escape, open portfolio via cost 12 first
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs   
+coldfire          all             88.9    472      478     6      333    7273.3    0      100    1010.8 
+hackrf-one        all             89.5    948      953     5      611    6934.7    0      100    1267   
+lily58-pro        all             100     311      311     0      52     3844.6    0      100    568.4  
+pic-programmer    all             100     86       86      0      0      1403      0      100    7.8    
+mean score 94.6 over 4 run(s)
+```
+
+coldfire: 4 signal opens (DSI, PWM1, CANRX, CLKOUT, all at the MCU) and 2 plane pads. hackrf-one varies between 3 and 6 open from run to run
+(time limits inside the phases; the other board on the machine changes the timing).
+
 2026-12-05, `scripts/run-parallel.sh -j 2`, mode all, eeda-topo (default preset: plane fan-out/join, open portfolio within 1300 s, quality portfolio 600 s)
 
 ```

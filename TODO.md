@@ -3,9 +3,9 @@
 Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md when a number changes.
 
 ## Quality (score)
-- [ ] latest: mean 94.5 (docs/results.md, 2026-12-05): coldfire 8 open (317 vias), hackrf-one 3 open (600 vias), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
-- [ ] coldfire: 2 signal opens left (DDAT0, AN6) and plane pads still open; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
-- [ ] hackrf-one: 3 open (DBGEN signal + plane joins), DRC 0; 1172 s with the portfolio (limit 1800); WeaveEngine completes 545/545
+- [ ] latest: mean 94.6 (docs/results.md, 2026-12-05): coldfire 6 open (333 vias; 4 signals at the MCU: DSI, PWM1, CANRX, CLKOUT), hackrf-one 3 open (600 vias), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
+- [ ] coldfire: MCU pads blocked once their neighbours fan out: rip up the neighbours around a blocked pad and renegotiate; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
+- [ ] hackrf-one: 3-6 open (run-to-run variance from time limits) (DBGEN signal + plane joins), DRC 0; 1172 s with the portfolio (limit 1800); WeaveEngine completes 545/545
 - [x] vias: lily58-pro 52 vs WeaveEngine 95 (quality portfolio)
 - [ ] vias; coldfire ~181 vs 189 (fine); hackrf ~380 reference
 - [ ] hand-routed baselines (originals from the upstream projects) so the bonus compares with hand routing
