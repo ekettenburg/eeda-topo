@@ -1231,12 +1231,15 @@ fn rerouteRipped(d: Data, st: Data, before: Data, hist: List, keep: List) {
     for hv in hist { h2.add(hv); }
     it = 0;
     more = true;
+    seen = {};
     while (more and (it < 12)) {
         more = false;
         for r2 in Rats.compute(d) {
             c2 = AutoRoute.mkConn(d, tbl, r2);
-            if ((it < 12) and (not before.has(J([c2.get("net"), "|", c2.get("pa"), "|", c2.get("pb")])))) {
+            k2 = J([c2.get("net"), "|", c2.get("pa"), "|", c2.get("pb")]);
+            if ((it < 12) and ((not before.has(k2)) and (not seen.has(k2)))) {
                 it++;
+                seen.set(k2, true);
                 if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG   reroute ", c2.get("net"), " ", c2.get("pa"), "->", c2.get("pb")])); }
                 // a pour pad: a new stub to a via in its pour first (what was ripped was usually its escape), then a route
                 done = false;
@@ -1303,9 +1306,15 @@ fn ripReroute(d: Data, st: Data) -> Int {
     cur = Rats.compute(d).length();
     open0 = cur;
     if (cur == 0) { return 0; }
+    // the escapes of pour pads are dear to rip (a fine-pitch pin seldom finds a second one): signals are ripped first
     hist = [];
     k = 0;
-    while (k < d.get("nets").length()) { hist.add(0.0); k++; }
+    while (k < d.get("nets").length()) {
+        hv = 0.0;
+        if (AutoRoute.inAnyZone(d, Net.netName(d, k))) { hv = 25.0; }
+        hist.add(hv);
+        k++;
+    }
     got = 0;
     tried = 0;
     rounds = 0;
