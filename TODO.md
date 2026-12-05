@@ -3,7 +3,7 @@
 Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md when a number changes.
 
 ## Quality (score)
-- [ ] latest: mean 94.6 (docs/results.md, 2026-12-05): coldfire 6 open (333 vias; 4 signals at the MCU: DSI, PWM1, CANRX, CLKOUT), hackrf-one 3 open (600 vias), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
+- [ ] latest: mean 94.8 (docs/results.md, 2026-12-05): coldfire 2 open (352 vias), hackrf-one 2 open (636 vias), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
 - [ ] coldfire: MCU pads blocked once their neighbours fan out: rip up the neighbours around a blocked pad and renegotiate; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
 - [ ] hackrf-one: 3-6 open (run-to-run variance from time limits) (DBGEN signal + plane joins), DRC 0; 1172 s with the portfolio (limit 1800); WeaveEngine completes 545/545
 - [x] vias: lily58-pro 52 vs WeaveEngine 95 (quality portfolio)
@@ -12,6 +12,8 @@ Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md 
 - [ ] Freerouting baselines (reference/freerouting, needs a JDK)
 
 ## Weave gaps still open (global task list #27, #28, #32-#34, #36, #38)
+- [ ] realisation: taut traces mostly hit other taut traces (inconsistent realisation); disc repair rescues few: an exact funnel / layer-wide pull like Weave's
+- [ ] nudgeParts (opt-in): moved nothing on coldfire in 654 s; needs smarter candidates (move away from the blocker, not 8 fixed angles)
 - [ ] realisation: exit windows, relax kernel, acute-angle repair, ends merge, teardrops
 - [ ] dynamic via sites (create/delete/flip with undo log) instead of the reserved sites
 - [ ] slide vias / straighten via positions after routing

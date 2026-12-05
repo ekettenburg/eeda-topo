@@ -1,5 +1,18 @@
 # Results
 
+2026-12-05 (latest), `scripts/run-parallel.sh -j 2`, mode all: rip-up and reroute (the ripped copper is routed again before the rip is judged), disc repair of taut traces, pour zones restored between portfolio variants
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs   
+coldfire          all             89.6    476      478     2      352    7601.5    0      100    1533.4 
+hackrf-one        all             89.8    951      953     2      636    7097.9    0      100    871.6  
+lily58-pro        all             100     311      311     0      52     3843      0      100    475.3  
+pic-programmer    all             100     86       86      0      0      1403      0      100    10.5   
+mean score 94.8 over 4 run(s)
+```
+
+Option `nudgeParts` (off: not part of the baseline, which keeps placement) on coldfire, one variant: 24 positions tried, no part moved, 654 s.
+
 2026-12-05 (later), `scripts/run-parallel.sh -j 2`, mode all: plane fan-out with a dog-leg escape, open portfolio via cost 12 first
 
 ```
