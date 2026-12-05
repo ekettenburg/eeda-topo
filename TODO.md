@@ -11,15 +11,69 @@ Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md 
 - [ ] hand-routed baselines (originals from the upstream projects) so the bonus compares with hand routing
 - [ ] Freerouting baselines (reference/freerouting, needs a JDK)
 
-## Weave gaps still open (global task list #27, #28, #32-#34, #36, #38)
-- [ ] realisation: taut traces mostly hit other taut traces (inconsistent realisation); disc repair rescues few: an exact funnel / layer-wide pull like Weave's
-- [ ] nudgeParts (opt-in): moved nothing on coldfire in 654 s; needs smarter candidates (move away from the blocker, not 8 fixed angles)
-- [ ] realisation: exit windows, relax kernel, acute-angle repair, ends merge, teardrops
-- [ ] dynamic via sites (create/delete/flip with undo log) instead of the reserved sites
-- [ ] slide vias / straighten via positions after routing
-- [ ] fan-out join by cost after routing; plane nets as negotiated pour joins (skeletons, give way / make way)
-- [ ] Phase 1 candidate lookahead beyond overflow/severed barrier terms
-- [ ] speed: topo search, planner and realisation (hackrf 86 s now vs Weave's 686 s: fine, but the interactive case wants ms)
+## WeaveEngine features not built yet (reference/WeaveEngine/docs/design.md, section numbers in brackets)
+Ordered by expected effect on open connections. What we already have: planar map with gates and capacity, slot-aware A*
+with relaxed search and blocking sets, Phase 1 (K candidates, crossings, demand, severed barriers, ICM, regret order),
+reserved via sites, untangle (only in portfolio variant 3), exit windows, per-trace disc repair against committed copper,
+rip-up and reroute judged after the ripped copper is rerouted, plane fan-out after/before routing, portfolio variants.
+
+Realisation (the biggest gap: most failed taut traces hit other taut traces, see the "first hits" log)
+- [ ] **pull a whole layer's traces tight together** (13.1/13.2): realise every wire of a layer from the topology in one pass,
+  DRC-check the layer, give each offending trace the discs the other trace was pulled against at that spot, pull the layer
+  again (up to 4 times) and keep the best. Today each trace is pulled alone against the copper committed before it, in commit
+  order, so neighbours disagree, and a failed trace falls to the A* corridor / A* router instead of staying topological
+- [ ] **exact funnel with discs** (13.1, `kernel.pull`) in place of the iterative relaxation in `mlTrace`: two taut strings that
+  may touch discs of either side, tangents between discs, arcs drawn round the outside in steps of 6 degrees or less, U-turns allowed by
+  the angle the wire's triangles sweep at a vertex. Wires against the same vertices then come out parallel/concentric by
+  construction, so wires that fit by capacity never collide
+- [ ] discs where a foreign wire leaves its pad (13.1), with the second and third pull once those points are known
+- [ ] trace ends that press against a pad-edge corner hop to the next edge round the pad (`terminals.straighten`, up to 8 rounds)
+- [ ] what is still wrong after repair goes back to topological rip-up (gates marked, history added), not to the A* router (13.2)
+- [ ] keep a wire's discs and first pull between runs until a gate of its own changes (13.1 "kept from one run to the next": ~4x
+  fewer disc computations)
+- [ ] only copper holds a trace off: no disc at a sleeping via site or at an own-net via it passes (13.1)
+
+Vias and layers
+- [ ] **dynamic via sites in the map** (12.2): create a site in the middle cell of a triangle (6 triangles, spokes carry the
+  wires in order), Delaunay flips round it (`legalise`), delete by ear-cutting with slots, undo log / journal for snapshots.
+  Today vias go to sites reserved before routing (`reserveSites`)
+- [ ] **multi-layer search chain** (12.3, 8.6): one search per layer seeded from every legal via point the previous one
+  reached (cost so far + via cost), reach per triangle, bound; more vias tried after a way is found (fewest vias is often a
+  long way round); `max_vias`
+- [ ] vias where a trace would do (13.2a): via worth (the track it takes away), replan each connection with fewest vias
+  first, compare by copper added, repeat up to 3 times; settle again after repair
+- [ ] sliding vias (13.3): step each via toward the line between its traces' corners while gates stay legal (blinkSP1: copper -4 %,
+  no new violations)
+- [ ] layer choice as a whole-board question (12.6): Phase 1 also gets one "underneath" way per other layer (via near each
+  end), and the crossing table picks the layer per connection. Today Phase 1 candidates are single-layer
+
+Rip-up and negotiation
+- [ ] full Phase 3 (10): pres_fac x1.5 per round from 0.5, hist += overflow, rip every wire on an over-full gate plus the
+  blocking sets of unrouted ones, rebuild the barrier union-find, reroute in regret order, keep the best state. Our repair
+  rounds `demote` one connection at a time; ripReroute works on the A* copper, not the topology
+- [ ] Phase 4 topology refinement (10): try other homotopy classes per net, keep if the realised board length drops
+- [ ] untangle on by default (11a), judged only on the nets involved (cheap); now only in portfolio variant 3
+
+Multi-pin nets and own-net copper (11)
+- [ ] **riding**: a run of same-net wires on a gate counts as one wire (the widest); in the search a place beside a wire of
+  its own net costs no room and 5 % of length; the A* estimate knows of the ride (else riding is only found on the direct way)
+- [ ] refinement judged by copper added, not length (a route that joins its net's trace is longer but adds less)
+- [ ] nets as trees grown from their own copper instead of fixed MST pad pairs
+
+Pours (11.2, 11.3)
+- [ ] pour skeletons: a wire as wide as the pour's minimum width, at the zone clearance, joining the pour's pads on its layer,
+  negotiated like any wire (gives way to signals, then fan-out takes its pad), so no trace cuts the pour into islands
+- [ ] fan-out after routing like Weave: 24 rays out to 2 mm, a via of the net within 1 mm shared, a short trace with no via when the
+  plane on the pad's own layer stops short, fixed own-net copper counts as joined; prefer joins that are not sharper (13.3b)
+
+Looks (not scored, but the boards are judged by eye)
+- [ ] acute-angle repair where one net's copper meets (13.3b), traces riding into a pad drawn as one (13.3c), teardrops
+  (14), straight pad exits (14)
+
+Other
+- [ ] nudgeParts (opt-in, ours): moved nothing on coldfire in 654 s; needs smarter candidates (move away from the blocker, not
+  8 fixed angles), and a shorter cap
+- [ ] speed: topo search, planner and realisation (the interactive case wants ms)
 
 ## Router / editor
 - [ ] `conn` mode: a specific pad pair instead of the k-th open connection
