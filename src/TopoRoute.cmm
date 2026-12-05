@@ -257,6 +257,7 @@ fn init(d: Data, u: Data, opts: Data) -> Data {
     st.set("who", "init");
     st.set("tTraceBad", 0);
     st.set("tRepaired", 0);
+    st.set("tUnexpl", 0);
     st.set("tG1", 0);
     st.set("tG2", 0);
     st.set("tG3", 0);
@@ -753,6 +754,7 @@ fn reserveSites(d: Data, st: Data) {
     nres = 0;
     nbad = 0;
     pts9 = [];
+    resv = [];
     while (ci < n) {
         if ((st.get("tOk").get(ci) == true) and (st.get("tLaid").get(ci) != true)) {
             c = st.get("q").get(ci);
@@ -764,6 +766,10 @@ fn reserveSites(d: Data, st: Data) {
             k = 0;
             while ((k + 1) < vl.length()) {
                 Obs.addCircle(oid, 2, -1, c.get("ni"), clr, vl.get(k), vl.get((k + 1)), (viaD / 2.0), (9000000000 + ci));
+                resv.add(vl.get(k));
+                resv.add(vl.get((k + 1)));
+                resv.add((viaD / 2.0));
+                resv.add(ci);
                 nres = (nres + 1);
                 pts9.add(vl.get(k));
                 pts9.add(vl.get((k + 1)));
@@ -773,6 +779,7 @@ fn reserveSites(d: Data, st: Data) {
         ci++;
     }
     Obs.build(oid, 3.0);
+    st.set("tResv", resv);
     k = 0;
     while ((k + 1) < pts9.length()) {
         if (Obs.free(oid, 0, -9, pts9.get(k), pts9.get((k + 1)), pts9.get(k), pts9.get((k + 1)), 0.05, 0.0, -1)) { nbad = (nbad + 1); }
@@ -844,14 +851,27 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
                 if (tp.length() < 4) { rr = 5; } else {
                     if (st.get("opts").get("noPull") != true) { tp = pull(st.get("oid"), ly, c.get("ni"), tp, (w / 2.0), clr); }
                     nd0 = xd.length();
+                    clean = true;
                     ti = 0;
                     while ((ti + 3) < tp.length()) {
                         if (not Obs.free(st.get("oid"), ly, c.get("ni"), tp.get(ti), tp.get((ti + 1)), tp.get((ti + 2)), tp.get((ti + 3)), (w / 2.0), clr, -1)) {
-                            hitDiscs(d, ly, nm, tp.get(ti), tp.get((ti + 1)), tp.get((ti + 2)), tp.get((ti + 3)), w, clr, xd);
+                            clean = false;
+                            hitDiscs(d, st, ly, nm, ci, tp.get(ti), tp.get((ti + 1)), tp.get((ti + 2)), tp.get((ti + 3)), w, clr, xd);
                         }
                         ti = (ti + 2);
                     }
-                    if (xd.length() == nd0) {
+                    if ((not clean) and (xd.length() == nd0)) {
+                        rr = 5;
+                        st.set("tUnexpl", (st.get("tUnexpl") + 1));
+                        if ((st.get("tUnexpl") < 8) and (not empty(Sys.env("EEDA_TOPO_DBG")))) {
+                            tj = 0;
+                            while ((tj + 3) < tp.length()) {
+                                if (not Obs.free(st.get("oid"), ly, c.get("ni"), tp.get(tj), tp.get((tj + 1)), tp.get((tj + 2)), tp.get((tj + 3)), (w / 2.0), clr, -1)) { Console.println(J(["DBG unexplained ", nm, " L", ly, " ", Mx.fmt(tp.get(tj), 3), ",", Mx.fmt(tp.get((tj + 1)), 3), " -> ", Mx.fmt(tp.get((tj + 2)), 3), ",", Mx.fmt(tp.get((tj + 3)), 3), " ", Json.encode(Obs.query(st.get("oid"), ly, c.get("ni"), tp.get(tj), tp.get((tj + 1)), tp.get((tj + 2)), tp.get((tj + 3)), (w / 2.0), clr, -1))])); }
+                                tj = (tj + 2);
+                            }
+                        }
+                    }
+                    if (clean) {
                         vias = [];
                         if (not last) { vias.add([ex, ey]); }
                         st.set("who", J(["taut repaired ", rr]));
@@ -930,8 +950,20 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
 
 // discs for the copper of other nets that segment a-b (a trace of net nm, width w, on layer ly) comes too close to: at the point of that
 // copper nearest the segment, radius what the trace owes it. Tracks and vias of the board as drawn so far.
-fn hitDiscs(d: Data, ly: Int, nm: String, ax: Float, ay: Float, bx: Float, by: Float, w: Float, clr: Float, out: List) {
+fn hitDiscs(d: Data, st: Data, ly: Int, nm: String, ci: Int, ax: Float, ay: Float, bx: Float, by: Float, w: Float, clr: Float, out: List) {
     lname = Doc.copperNames(d).get(ly);
+    // via sites reserved for connections not drawn yet
+    rv = st.get("tResv");
+    if (not empty(rv)) {
+        k = 0;
+        while ((k + 3) < rv.length()) {
+            if (rv.get((k + 3)) != ci) {
+                need = ((clr + (w / 2.0)) + (rv.get((k + 2)) + 0.01));
+                if (Geo.ptSeg(rv.get(k), rv.get((k + 1)), ax, ay, bx, by) < need) { out.add(rv.get(k)); out.add(rv.get((k + 1))); out.add((need + 0.02)); }
+            }
+            k = (k + 4);
+        }
+    }
     for t in d.get("tracks") {
         if ((t.get("layer") == lname) and (t.get("net") != nm)) {
             need = ((clr + (w / 2.0)) + ((t.get("w") / 2.0) + 0.01));
@@ -1220,7 +1252,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         st.set("liveMsg", J(["routing planned corridors ", st.get("tpos"), " of ", n]));
         Doc.touch(d);
         if ((st.get("tpos") >= n) and (not empty(Sys.env("EEDA_TOPO_DBG")))) { Console.println(J(["DBG drc after detail round ", st.get("tRepair"), ": ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
-        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair) rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
+        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair, ", st.get("tUnexpl"), " unexplained) rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
             // design-rule feedback (WeaveEngine 13.2): where the geometry could not be drawn, the capacity estimate was too high; lower it there, plan those again
             nrep = 0;
             if (st.get("tRepair") < repMax()) {
