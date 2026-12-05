@@ -1264,10 +1264,14 @@ CmmValue Topo_mlLayerPull(CmmValue self, CmmValue mv, CmmValue lv, CmmValue rv) 
                 if (!seen.insert(pk).second) continue;
                 double owe = std::max(A.clr, B.clr) + A.w / 2.0 + B.w / 2.0; V2 pa, pb; double dd = segSeg(A.pts[sa], A.pts[sa + 1], B.pts[sb], B.pts[sb + 1], &pa, &pb);
                 if (dd >= owe - 0.002) continue;
+                { static int nd = 0; static const bool dbg = getenv("EEDA_LP_DBG") != nullptr; if (dbg && nd < 40) { nd++; fprintf(stderr, "LP r%d ci %d/%d net %d/%d l%d d %.3f owe %.3f A %.3f,%.3f-%.3f,%.3f (%zu pts) B %.3f,%.3f-%.3f,%.3f (%zu pts)\n", r, A.ci, B.ci, A.net, B.net, A.l, dd, owe, A.pts[sa].x, A.pts[sa].y, A.pts[sa+1].x, A.pts[sa+1].y, A.pts.size(), B.pts[sb].x, B.pts[sb].y, B.pts[sb+1].x, B.pts[sb+1].y, B.pts.size()); } }
                 // not at a shared end point region of the pads: a conflict within a pad's own reach is the pad exit's business
                 conf++;
                 auto put = [&](It& X, std::vector<double>& xd, V2 c, double rad) { if (d2(c, X.s) < rad + X.w || d2(c, X.e) < rad + X.w) return; for (size_t q = 0; q + 2 < xd.size(); q += 3) if (fhypot(xd[q] - c.x, xd[q + 1] - c.y) < 0.03) { xd[q + 2] = std::max(xd[q + 2], rad); return; } xd.push_back(c.x); xd.push_back(c.y); xd.push_back(rad); };
                 put(A, add[ia], pb, owe + 0.01); put(B, add[ib], pa, owe + 0.01); } }
+        if (getenv("EEDA_LP_DBG")) { std::set<int> inv; std::set<std::pair<int,int>> prs; for (auto k : seen) {} int big = 0, crossers = 0; for (auto& x : it) if (x.pts.size() > 100) big++;
+            for (size_t i = 0; i < it.size(); i++) if (!add[i].empty()) inv.insert((int)i);
+            fprintf(stderr, "LPSTAT r%d items %zu inConflict %zu big(>100pts) %d segconf %d\n", r, it.size(), inv.size(), big, conf); (void)crossers; (void)prs; }
         cmm_list_add(stats, cmm_int(conf));
         if (conf < bestC) { bestC = conf; for (auto& x : it) x.best = x.xd; }
         if (conf == 0 || r == rounds) break;
