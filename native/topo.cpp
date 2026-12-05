@@ -554,33 +554,66 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
     // exact start (WeaveEngine's funnel, 13.1): the shortest path from S to G through every gate's window [A, B]; the relaxation then only
     // has the discs to wrap. Started from the gate midpoints, the relaxation could settle in a zigzag that crossed neighbouring wires.
     static const bool nofun = getenv("EEDA_FUNNEL") == nullptr;   // opt-in while measured
-    bool funneled = false;
+    bool funneled = false, skipRelax = false;
     if (!nofun) {
         auto cr = [](V2 a, V2 b, V2 c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); };
         std::vector<V2> PL(m + 2), PR(m + 2); PL[0] = PR[0] = S; PL[m + 1] = PR[m + 1] = G; bool okf = true;
+        std::vector<V2> CL(m + 2, S), CR(m + 2, S); std::vector<double> RL(m + 2, 0.0), RR(m + 2, 0.0);
         for (int i = 0; i < m; i++) { V2 w3; int t = steps[i].tri; bool have = false;
             if (t >= 0) { const Tri& tt = T->tr[t]; for (int c = 0; c < 3; c++) if (tt.v[c] != gi[i].v0 && tt.v[c] != gi[i].v1) { w3 = vpt(tt.v[c]); have = true; } }
             if (!have) w3 = G;
             double o = cr(gi[i].p0, gi[i].p1, w3); if (fabs(o) < 1e-12) { okf = false; break; }
             // travel goes to the w3 side of p0->p1: if w3 is left of p0->p1, p0 is on the left of the travel
-            if (o > 0) { PL[i + 1] = gi[i].A; PR[i + 1] = gi[i].B; } else { PL[i + 1] = gi[i].B; PR[i + 1] = gi[i].A; } }
+            double ra = (gi[i].r0 > 0) ? d2(gi[i].A, gi[i].p0) : 0.0, rb = (gi[i].r1 > 0) ? d2(gi[i].B, gi[i].p1) : 0.0;
+            if (o > 0) { PL[i + 1] = gi[i].A; PR[i + 1] = gi[i].B; CL[i + 1] = gi[i].p0; RL[i + 1] = ra; CR[i + 1] = gi[i].p1; RR[i + 1] = rb; }
+            else { PL[i + 1] = gi[i].B; PR[i + 1] = gi[i].A; CL[i + 1] = gi[i].p1; RL[i + 1] = rb; CR[i + 1] = gi[i].p0; RR[i + 1] = ra; } }
         if (okf) {
-            std::vector<V2> path; std::vector<int> pidx; path.push_back(S); pidx.push_back(0);
+            std::vector<V2> path; std::vector<int> pidx, pside; path.push_back(S); pidx.push_back(0); pside.push_back(0);
             V2 apex = S, lft = S, rgt = S; int ai = 0, li = 0, ri = 0; int guard = 0;
             for (int i = 1; i <= m + 1 && guard < 100000; i++, guard++) {
                 V2 pl = PL[i], pr = PR[i];
                 // right side
                 if (cr(apex, rgt, pr) >= 0) {
                     if ((apex.x == rgt.x && apex.y == rgt.y) || cr(apex, lft, pr) < 0) { rgt = pr; ri = i; }
-                    else { path.push_back(lft); pidx.push_back(li); apex = lft; ai = li; rgt = apex; ri = ai; i = ai; continue; } }
+                    else { path.push_back(lft); pidx.push_back(li); pside.push_back(1); apex = lft; ai = li; rgt = apex; ri = ai; i = ai; continue; } }
                 // left side
                 if (cr(apex, lft, pl) <= 0) {
                     if ((apex.x == lft.x && apex.y == lft.y) || cr(apex, rgt, pl) > 0) { lft = pl; li = i; }
-                    else { path.push_back(rgt); pidx.push_back(ri); apex = rgt; ai = ri; lft = apex; li = ai; i = ai; continue; } }
+                    else { path.push_back(rgt); pidx.push_back(ri); pside.push_back(2); apex = rgt; ai = ri; lft = apex; li = ai; i = ai; continue; } }
             }
-            path.push_back(G); pidx.push_back(m + 1);
+            path.push_back(G); pidx.push_back(m + 1); pside.push_back(0);
+            static const bool direct = getenv("EEDA_FUNNEL") && atoi(getenv("EEDA_FUNNEL")) >= 2;
+            if (direct && M->xd.empty()) {
+                // each corner is the end of a window, on the disc round its gate end (radius: what the wire owes that vertex); runs of corners
+                // round one vertex become one arc, entered and left on tangents
+                struct Cn { V2 c; double r; std::vector<V2> pts; };
+                std::vector<Cn> grp; std::vector<V2> fixedPts;
+                for (size_t k = 1; k + 1 < path.size(); k++) { int pi = pidx[k]; V2 c = pside[k] == 1 ? CL[pi] : CR[pi]; double r = pside[k] == 1 ? RL[pi] : RR[pi];
+                    if (!grp.empty() && d2(grp.back().c, c) < 1e-9 && fabs(grp.back().r - r) < 0.02) { grp.back().r = std::max(grp.back().r, r); grp.back().pts.push_back(path[k]); }
+                    else { Cn g; g.c = c; g.r = r; g.pts.push_back(path[k]); grp.push_back(g); } }
+                // tangent points: from the point before (previous group's exit, else S) and to the point after, refined three times
+                size_t ng = grp.size(); std::vector<V2> tin(ng), tout(ng);
+                for (size_t g = 0; g < ng; g++) { tin[g] = grp[g].pts.front(); tout[g] = grp[g].pts.back(); }
+                auto tangent = [&](V2 from, const Cn& g, V2 near, V2* t) -> bool { double dd = d2(from, g.c); if (g.r < 1e-6 || dd <= g.r * 1.0001) return false;
+                    double a0 = atan2(from.y - g.c.y, from.x - g.c.x), h = acos(g.r / dd); V2 t1{g.c.x + g.r * cos(a0 + h), g.c.y + g.r * sin(a0 + h)}, t2{g.c.x + g.r * cos(a0 - h), g.c.y + g.r * sin(a0 - h)};
+                    *t = d2(t1, near) < d2(t2, near) ? t1 : t2; return true; };
+                for (int it2 = 0; it2 < 3; it2++) for (size_t g = 0; g < ng; g++) { V2 prev = g == 0 ? S : tout[g - 1], next = g + 1 == ng ? G : tin[g + 1]; V2 t;
+                    if (tangent(prev, grp[g], grp[g].pts.front(), &t)) tin[g] = t; if (tangent(next, grp[g], grp[g].pts.back(), &t)) tout[g] = t; }
+                std::vector<V2> res; res.push_back(S);
+                auto angDiff = [](double x, double y) { return fmod(x - y + 3 * M_PI, 2 * M_PI) - M_PI; };
+                for (size_t g = 0; g < ng; g++) { const Cn& G0 = grp[g]; if (G0.r < 1e-6) { for (auto& q : G0.pts) res.push_back(q); continue; }
+                    // sweep from tin through the corners to tout, step by step the short way between consecutive angles
+                    std::vector<double> an; an.push_back(atan2(tin[g].y - G0.c.y, tin[g].x - G0.c.x)); for (auto& q : G0.pts) an.push_back(atan2(q.y - G0.c.y, q.x - G0.c.x)); an.push_back(atan2(tout[g].y - G0.c.y, tout[g].x - G0.c.x));
+                    double sw = 0; for (size_t q = 1; q < an.size(); q++) sw += angDiff(an[q], an[q - 1]);
+                    int stp = std::max(1, (int)ceil(fabs(sw) / (8.0 * M_PI / 180.0))); double rr = G0.r * 1.0002, rm = rr / cos(fabs(sw) / stp / 2.0);
+                    for (int q = 0; q <= stp; q++) { double ang = an[0] + sw * q / stp; double rad = (q == 0 || q == stp) ? rr : rm; res.push_back(V2{G0.c.x + rad * cos(ang), G0.c.y + rad * sin(ang)}); } }
+                res.push_back(G);
+                P.clear(); for (auto& q : res) P.push_back(BPt{q, 0, -1, {0, 0}, 0, -1});
+                funneled = true; skipRelax = true;
+            }
             // put each gate point where the path crosses its window
             size_t k = 0;
+            if (!skipRelax)
             for (int i = 0; i < m; i++) { int pi = i + 1; while (k + 1 < pidx.size() && pidx[k + 1] < pi) k++;
                 V2 q; if (k + 1 < pidx.size() && pidx[k + 1] == pi) q = path[k + 1]; else if (k + 1 < pidx.size()) {
                     V2 a = path[k], b = path[k + 1], c = gi[i].A, dd = gi[i].B; double den = (b.x - a.x) * (dd.y - c.y) - (b.y - a.y) * (dd.x - c.x);
@@ -589,6 +622,7 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
                 P[pi].p = q; }
             funneled = true; }
     }
+    if (!skipRelax) {
     for (int round = 0; round < 10; round++) {
         relax(round == 0 ? (funneled ? 0 : 120) : 40);
         bool added = false;
@@ -612,6 +646,7 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
                     V2 np{dv.first.x + dir.x / dl * (dv.second + 1e-4), dv.first.y + dir.y / dl * (dv.second + 1e-4)}; BPt c{np, 2, -1, dv.first, dv.second, P[i].tri}; P.insert(P.begin() + i + 1, c); added = true; i++; break; } } }
         if (!added) break; }
     relax(60);
+    }
     if (getenv("EEDA_TRACE_DEBUG") && P.size() > 100 && m < 14) { fprintf(stderr, "trace: gates %d points %zu start %.3f,%.3f goal %.3f,%.3f\n", m, P.size(), S.x, S.y, G.x, G.y);
         for (int i = 0; i < m; i++) fprintf(stderr, "   gate %d len %.3f r0 %.3f r1 %.3f window %.3f order %zu\n", i, d2(gi[i].p0, gi[i].p1), gi[i].r0, gi[i].r1, d2(gi[i].A, gi[i].B), T->ed[steps[i].e].order.size());
         for (size_t i = 0; i < P.size() && i < 40; i++) fprintf(stderr, "   p%zu kind %d (%.3f,%.3f) c(%.3f,%.3f) r %.3f\n", i, P[i].kind, P[i].p.x, P[i].p.y, P[i].c.x, P[i].c.y, P[i].r); }
@@ -1302,6 +1337,10 @@ CmmValue Topo_mlLayerPull(CmmValue self, CmmValue mv, CmmValue lv, CmmValue rv) 
                 if (!seen.insert(pk).second) continue;
                 double owe = std::max(A.clr, B.clr) + A.w / 2.0 + B.w / 2.0; V2 pa, pb; double dd = segSeg(A.pts[sa], A.pts[sa + 1], B.pts[sb], B.pts[sb + 1], &pa, &pb);
                 if (dd >= owe - 0.002) continue;
+                { static int ng = 0; if (getenv("EEDA_LP_DBG") && ng < 3 && dd < 0.01) { ng++; for (int z = 0; z < 2; z++) { It& X = z ? B : A; int pid = X.ci * 8 + X.pk; Topo* TT = M->L[X.l]; const auto& stp = TT->wires[pid];
+                        fprintf(stderr, "LPG %c ci %d pk %d net %d wireNet %d gates:", z ? 'B' : 'A', X.ci, X.pk, X.net, M->wireNet[pid]);
+                        for (auto& g : stp) { const auto& o = TT->ed[g.e].order; int pos = -1; for (size_t q = 0; q < o.size(); q++) if (o[q] == pid) pos = (int)q; int other = z ? A.ci * 8 + A.pk : B.ci * 8 + B.pk; int opos = -1; for (size_t q = 0; q < o.size(); q++) if (o[q] == other) opos = (int)q;
+                            fprintf(stderr, " e%d[%d/%zu%s]", g.e, pos, o.size(), opos >= 0 ? (opos < pos ? " o<" : " o>") : ""); } fprintf(stderr, "\n"); for (size_t q = 0; q < X.pts.size(); q++) if (fabs(X.pts[q].x - pa.x) < 1.5 && fabs(X.pts[q].y - pa.y) < 1.5) fprintf(stderr, "LPP %c %zu %.4f %.4f\n", z ? 'B' : 'A', q, X.pts[q].x, X.pts[q].y); } } }
                 { static int nd = 0; static const bool dbg = getenv("EEDA_LP_DBG") != nullptr; if (dbg && nd < 40) { nd++; fprintf(stderr, "LP r%d ci %d/%d net %d/%d l%d d %.3f owe %.3f A %.3f,%.3f-%.3f,%.3f (%zu pts) B %.3f,%.3f-%.3f,%.3f (%zu pts)\n", r, A.ci, B.ci, A.net, B.net, A.l, dd, owe, A.pts[sa].x, A.pts[sa].y, A.pts[sa+1].x, A.pts[sa+1].y, A.pts.size(), B.pts[sb].x, B.pts[sb].y, B.pts[sb+1].x, B.pts[sb+1].y, B.pts.size()); } }
                 // not at a shared end point region of the pads: a conflict within a pad's own reach is the pad exit's business
                 conf++;
