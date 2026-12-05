@@ -789,6 +789,56 @@ fn reserveSites(d: Data, st: Data) {
     st.get("log").add(J(["reserved ", nres, " via sites, not seen by a probe: ", nbad]));
 }
 
+// WeaveEngine 13.1/13.2 for a whole board: every planned piece is pulled taut at once, and traces of different nets that come too close
+// take discs at each other (native mlLayerPull, up to 4 rounds); detail then draws each piece with its discs, so the traces drawn one at a
+// time agree with the neighbours that are drawn later
+fn layerPull(d: Data, st: Data) {
+    xi = [];
+    xd = [];
+    st.set("tXDi", xi);
+    st.set("tXD", xd);
+    if (st.get("opts").get("layerPull") != true) { return; }
+    t0 = Host.ticks();
+    tbl = st.get("tbl");
+    n = st.get("tn");
+    items = [];
+    cnt = 0;
+    ci = 0;
+    while (ci < n) {
+        xi.add(-1);
+        if ((st.get("tOk").get(ci) == true) and (st.get("tLaid").get(ci) != true)) {
+            c = st.get("q").get(ci);
+            nm = c.get("net");
+            w = Drc.widthForConn(d, tbl, c);
+            clr = Drc.lookup(tbl, "c", nm);
+            pcs = Topo.mlPieces(st.get("tML"), ci);
+            np = (pcs.length() - 1);
+            vl = pcs.get(np);
+            xi.set(ci, cnt);
+            sx = c.get("ax");
+            sy = c.get("ay");
+            pk = 0;
+            while (pk < np) {
+                ex = c.get("bx");
+                ey = c.get("by");
+                if ((pk + 1) < np) { ex = vl.get((pk * 2)); ey = vl.get(((pk * 2) + 1)); }
+                items.add(ci); items.add(pk); items.add(sx); items.add(sy); items.add(ex); items.add(ey); items.add(w); items.add(clr);
+                cnt++;
+                sx = ex;
+                sy = ey;
+                pk++;
+            }
+        }
+        ci++;
+    }
+    rs = 4;
+    if (not empty(st.get("opts").get("lpRounds"))) { rs = st.get("opts").get("lpRounds"); }
+    res = Topo.mlLayerPull(st.get("tML"), items, rs);
+    k = 0;
+    while (k < cnt) { xd.add(res.get(k)); k++; }
+    st.get("log").add(J(["layer pull: ", cnt, " pieces, conflicts per round ", Json.encode(res.get(cnt)), ", ", Mx.fmt(((Host.ticks() - t0) / 1000.0), 1), " s"]));
+}
+
 fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
     c = st.get("q").get(ci);
     tbl = st.get("tbl");
@@ -814,6 +864,14 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
         last = ((pk + 1) == np);
         if (not last) { ex = vl.get((pk * 2)); ey = vl.get(((pk * 2) + 1)); }
         got = false;
+        pre = [];
+        if (not empty(st.get("tXDi"))) {
+            if (ci < st.get("tXDi").length()) {
+                i0 = st.get("tXDi").get(ci);
+                if (i0 >= 0) { pre = st.get("tXD").get((i0 + pk)); }
+            }
+        }
+        Topo.mlSetDiscs(st.get("tML"), pre);
         xi = 0;
         xmax = 4;
         if (st.get("opts").get("notaut") == true) { xmax = 0; }
@@ -845,7 +903,7 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
         // repair (WeaveEngine 13.2): the trace met copper its own triangles do not show (a wire drawn round a vertex outside them, a via in the
         // next triangle); it takes a disc at each such spot, a clearance wider than what is there, and is pulled again
         if ((not got) and (st.get("opts").get("noDiscRepair") != true)) {
-            xd = [];
+            xd = AutoRoute.copyList(pre);
             rr = 0;
             while ((not got) and (rr < 5)) {
                 tp = Topo.mlTrace(st.get("tML"), ci, pk, sx, sy, ex, ey, w, clr, 0.03);
@@ -960,6 +1018,7 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
                 st.get("log").add(J(["   half rules ", ra.get("segs").length(), " hairline ", rb.get("segs").length(), " w ", w, " clr ", clr, " pitch ", pitch]));
             }
         }
+        Topo.mlSetDiscs(st.get("tML"), []);
         sx = ex;
         sy = ey;
         pk++;
@@ -1272,6 +1331,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
             }
             if (not empty(Sys.env("EEDA_NODETFIRST"))) { ord9 = []; k9 = 0; while (k9 < n) { ord9.add(k9); k9++; } }
             st.set("tDetOrd", ord9);
+            layerPull(d, st);
         }
         while (((Host.ticks() - t0) < ms) and (st.get("tpos") < n)) {
             ci = st.get("tDetOrd").get(st.get("tpos"));

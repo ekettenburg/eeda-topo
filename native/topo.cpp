@@ -1220,6 +1220,66 @@ CmmValue Topo_mlSetDiscs(CmmValue self, CmmValue mv, CmmValue lv) {
     if (lv.tag == CV_LIST) for (int64_t i = 0; i < lv.list->len; i++) M->xd.push_back(F(lv.list->items[i]));
     return cmm_empty();
 }
+// layerPull(ml, items, rounds) -> [discs of item 0 (x, y, r)*, discs of item 1, ..., [conflicts per round]]
+// WeaveEngine 13.2 for the whole board at once: every planned piece (items: ci, piece, sx, sy, ex, ey, w, clr per piece) is pulled taut
+// from the topology, the traces of different nets on one layer that come closer than they owe each other are found, and each of the two
+// takes a disc at the other's nearest point (what it owes that trace); the layer is pulled again with those discs, up to `rounds` times,
+// and the discs of the round with the fewest conflicts are returned. Detail then draws each trace with its discs, so traces drawn one at a
+// time agree with their neighbours instead of each being pulled alone against what happens to be drawn before it.
+static double segSeg(V2 a, V2 b, V2 c, V2 d, V2* pa, V2* pb) {
+    auto cr = [](V2 o, V2 p, V2 q) { return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x); };
+    double d1 = cr(a, b, c), d2v = cr(a, b, d), d3 = cr(c, d, a), d4 = cr(c, d, b);
+    if (((d1 > 0 && d2v < 0) || (d1 < 0 && d2v > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) { double t = d3 / (d3 - d4); V2 x{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)}; *pa = x; *pb = x; return 0; }
+    V2 f; double best = 1e30, dd;
+    dd = segDist(c, d, a, &f); if (dd < best) { best = dd; *pa = a; *pb = f; }
+    dd = segDist(c, d, b, &f); if (dd < best) { best = dd; *pa = b; *pb = f; }
+    dd = segDist(a, b, c, &f); if (dd < best) { best = dd; *pa = f; *pb = c; }
+    dd = segDist(a, b, d, &f); if (dd < best) { best = dd; *pa = f; *pb = d; }
+    return best;
+}
+CmmValue Topo_mlLayerPull(CmmValue self, CmmValue mv, CmmValue lv, CmmValue rv) {
+    (void)self; CmmValue out = cmm_new_list(); ML* M = MLp(mv); if (!M || lv.tag != CV_LIST) return out;
+    struct It { int ci, pk, l, net; V2 s, e; double w, clr; std::vector<double> xd, best; std::vector<V2> pts; };
+    std::vector<It> it; int64_t n = lv.list->len / 8;
+    for (int64_t i = 0; i < n; i++) { CmmValue* v = lv.list->items + i * 8; It x; x.ci = (int)I(v[0]); x.pk = (int)I(v[1]); x.s = V2{F(v[2]), F(v[3])}; x.e = V2{F(v[4]), F(v[5])}; x.w = F(v[6]); x.clr = F(v[7]);
+        x.l = -1; x.net = -1; int pid = x.ci * 8 + x.pk; if (x.ci >= 0 && (size_t)x.ci < M->conns.size() && (size_t)pid < M->pieceLayer.size()) { x.l = M->pieceLayer[pid]; x.net = M->conns[x.ci].net; } it.push_back(x); }
+    int rounds = (int)I(rv); if (rounds < 1) rounds = 1; std::vector<double> saved = M->xd; CmmValue stats = cmm_new_list(); int bestC = INT32_MAX;
+    std::vector<char> dirty(it.size(), 1);
+    for (int r = 0; r <= rounds; r++) {
+        for (size_t i = 0; i < it.size(); i++) { if (!dirty[i]) continue; it[i].pts.clear(); if (it[i].l < 0) continue; M->xd = it[i].xd; mlTrace(M, it[i].ci, it[i].pk, it[i].s, it[i].e, it[i].w, it[i].clr, 0.03, it[i].net, it[i].pts); }
+        std::fill(dirty.begin(), dirty.end(), 0);
+        // grid of segments per layer
+        const double cs = 1.0; std::unordered_map<uint64_t, std::vector<std::pair<int, int>>> grid;
+        auto key = [&](int l, int gx, int gy) { return ((uint64_t)(uint32_t)l << 48) ^ ((uint64_t)(uint32_t)(gx + 100000) << 24) ^ (uint64_t)(uint32_t)(gy + 100000); };
+        double reach = 0; for (auto& x : it) reach = std::max(reach, x.clr + x.w); 
+        for (size_t i = 0; i < it.size(); i++) { auto& P = it[i].pts; for (size_t k = 0; k + 1 < P.size(); k++) {
+                int gx0 = (int)floor((std::min(P[k].x, P[k + 1].x) - reach) / cs), gx1 = (int)floor((std::max(P[k].x, P[k + 1].x) + reach) / cs);
+                int gy0 = (int)floor((std::min(P[k].y, P[k + 1].y) - reach) / cs), gy1 = (int)floor((std::max(P[k].y, P[k + 1].y) + reach) / cs);
+                if ((int64_t)(gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 4000) continue;
+                for (int gx = gx0; gx <= gx1; gx++) for (int gy = gy0; gy <= gy1; gy++) grid[key(it[i].l, gx, gy)].push_back({(int)i, (int)k}); } }
+        std::unordered_set<uint64_t> seen; int conf = 0; std::vector<std::vector<double>> add(it.size());
+        for (auto& kv : grid) { auto& v = kv.second; for (size_t a = 0; a < v.size(); a++) for (size_t b = a + 1; b < v.size(); b++) {
+                int ia = v[a].first, ib = v[b].first; if (ia == ib) continue; It &A = it[ia], &B = it[ib]; if (A.net == B.net || A.l != B.l) continue;
+                int sa = v[a].second, sb = v[b].second; uint64_t pk = ia < ib ? (((uint64_t)ia << 44) ^ ((uint64_t)sa << 30) ^ ((uint64_t)ib << 12) ^ (uint64_t)sb) : (((uint64_t)ib << 44) ^ ((uint64_t)sb << 30) ^ ((uint64_t)ia << 12) ^ (uint64_t)sa);
+                if (!seen.insert(pk).second) continue;
+                double owe = std::max(A.clr, B.clr) + A.w / 2.0 + B.w / 2.0; V2 pa, pb; double dd = segSeg(A.pts[sa], A.pts[sa + 1], B.pts[sb], B.pts[sb + 1], &pa, &pb);
+                if (dd >= owe - 0.002) continue;
+                // not at a shared end point region of the pads: a conflict within a pad's own reach is the pad exit's business
+                conf++;
+                auto put = [&](It& X, std::vector<double>& xd, V2 c, double rad) { if (d2(c, X.s) < rad + X.w || d2(c, X.e) < rad + X.w) return; for (size_t q = 0; q + 2 < xd.size(); q += 3) if (fhypot(xd[q] - c.x, xd[q + 1] - c.y) < 0.03) { xd[q + 2] = std::max(xd[q + 2], rad); return; } xd.push_back(c.x); xd.push_back(c.y); xd.push_back(rad); };
+                put(A, add[ia], pb, owe + 0.01); put(B, add[ib], pa, owe + 0.01); } }
+        cmm_list_add(stats, cmm_int(conf));
+        if (conf < bestC) { bestC = conf; for (auto& x : it) x.best = x.xd; }
+        if (conf == 0 || r == rounds) break;
+        for (size_t i = 0; i < it.size(); i++) if (!add[i].empty()) { for (size_t q = 0; q + 2 < add[i].size(); q += 3) { bool merged = false; auto& xd = it[i].xd;
+                    for (size_t z = 0; z + 2 < xd.size(); z += 3) if (fhypot(xd[z] - add[i][q], xd[z + 1] - add[i][q + 1]) < 0.03) { xd[z + 2] = std::max(xd[z + 2], add[i][q + 2]); merged = true; break; }
+                    if (!merged && xd.size() < 3 * 60) { xd.push_back(add[i][q]); xd.push_back(add[i][q + 1]); xd.push_back(add[i][q + 2]); } }
+                dirty[i] = 1; }
+    }
+    M->xd = saved;
+    for (auto& x : it) { CmmValue l = cmm_new_list(); for (double v : x.best) cmm_list_add(l, cmm_float(v)); cmm_list_add(out, l); }
+    cmm_list_add(out, stats); return out;
+}
 // check(ml) -> [corner invariant violations, gates over capacity] summed over layers
 CmmValue Topo_mlCheck(CmmValue self, CmmValue mv) {
     (void)self; CmmValue out = cmm_new_list(); ML* M = MLp(mv); if (!M) return out; int bad = 0, over = 0;
