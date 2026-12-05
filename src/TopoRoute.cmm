@@ -115,18 +115,26 @@ fn pfNext(d: Data, st: Data) -> Bool {
     for t in d.get("tracks") { tl = (tl + Geo.dist(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"))); }
     nvia = d.get("vias").length();
     idx = st.get("pfIdx");
-    // complete (no open signal): vias and length weigh as the score weighs them (relative to each other: log), a DRC message is worse than any of them
-    drc = 0;
-    if ((open - plane) == 0) { drc = drcCount(d, st); }
-    sc = (((((open - plane) * 1000000.0) + (plane * 100000.0)) + (drc * 10000.0)) + (1000.0 * (lnf((nvia + 1.0)) + lnf(Math.max(tl, 1.0)))));
+    // vias and length weigh as the score weighs them (relative to each other: log), a DRC message is worse than any of them, an open connection worse still
+    // an open pour pad counts as much as an open signal (the score counts both, and an unjoined supply pin is a defect)
+    drc = drcCount(d, st);
+    sc = ((((open * 1000000.0) + (drc * 10000.0)) + (1000.0 * (lnf((nvia + 1.0)) + lnf(Math.max(tl, 1.0))))) - (plane * 0.0));
     st.get("log").add(J(["portfolio variant ", idx, st.get("pfTag"), ": open ", open, " (plane ", plane, ")", " vias ", nvia, " length ", Mx.fmt(tl, 1), " drc ", drc, " score ", Mx.fmt(sc, 1), " at ", Mx.fmt(((Host.ticks() - st.get("pfT0")) / 1000.0), 1), " s"]));
     if (sc < st.get("pfScore")) { st.set("pfScore", sc); st.set("pfBest", AutoRoute.snapshot(d)); }
     nv = 2;
     if (not empty(base.get("pfMax"))) { nv = base.get("pfMax"); }
     // quality mode: the first variant routed every signal; the others are raced for fewer vias and less copper, within a time budget
-    if ((idx == 0) and (((open - plane) == 0) and (base.get("pfQuality") != "off"))) { st.set("pfQ", true); }
+    if ((idx == 0) and ((open == 0) and (base.get("pfQuality") != "off"))) { st.set("pfQ", true); }
     qmode = (st.get("pfQ") == true);
-    more = (((open - plane) > 0) and (idx < nv));
+    more = ((open > 0) and (idx < nv));
+    if (idx == 0) { st.set("pfT1", ((Host.ticks() - st.get("pfT0")) / 1000.0)); }
+    if (more) {
+        // open connections: the next variant only if it can end within the budget (it takes about as long as the first)
+        ob = 1300.0;
+        if (not empty(base.get("pfSecs"))) { ob = base.get("pfSecs"); }
+        more = ((((Host.ticks() - st.get("pfT0")) / 1000.0) + st.get("pfT1")) < ob);
+        if (not more) { st.get("log").add("portfolio: no time for another variant"); }
+    }
     if (qmode) {
         qb = 600.0;
         if (not empty(base.get("pfQSecs"))) { qb = base.get("pfQSecs"); }
@@ -138,7 +146,6 @@ fn pfNext(d: Data, st: Data) -> Bool {
         if (sc > st.get("pfScore")) { AutoRoute.restore(d, st.get("pfBest")); Sync.afterBoard(d); Zones.fillAll(d); st.get("log").add("portfolio: kept the best variant"); }
         return false;
     }
-    if (idx == 0) { st.set("pfT1", ((Host.ticks() - st.get("pfT0")) / 1000.0)); }
     log = st.get("log");
     best = st.get("pfBest");
     score = st.get("pfScore");
@@ -1195,6 +1202,67 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
 }
 
 
+// A pour pad the stub stitch could not join: an A* route on the pad's layer to the nearest free via spot inside its pour (up to 4 mm away),
+// then the via there. Returns true when it is joined.
+fn stitchRoute(d: Data, st: Data, pi: Int, num: String, ni: Int) -> Bool {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    nm = Net.netName(d, ni);
+    nl = d.get("layers");
+    p = d.get("parts").get(pi);
+    fp = Doc.libFp(d, p);
+    viaD = Drc.lookup(tbl, "v", nm);
+    viaDr = Drc.lookup(tbl, "d", nm);
+    clr = Drc.lookup(tbl, "c", nm);
+    pm = AutoRoute.padMask(d, pi, num);
+    pl = 0;
+    while ((pl < nl) and (Mx.andi(Mx.shr(pm, pl), 1) == 0)) { pl++; }
+    if (pl >= nl) { return false; }
+    for pad in fp.get("pads") {
+        if (pad.get("num") == num) {
+            q = Geo.fpPt(p, pad.get("x"), pad.get("y"));
+            // already a via of the net close by: the pad was joined
+            for v in d.get("vias") { if ((v.get("net") == nm) and (Geo.dist(v.get("x"), v.get("y"), q.get(0), q.get(1)) < 1.0)) { return false; } }
+            cands = [];
+            r0 = ((Math.max(pad.get("w"), pad.get("h")) / 2.0) + (viaD / 2.0));
+            ring = 0;
+            while (ring < 14) {
+                r = (r0 + (ring * 0.25));
+                nk = Mx.toInt((r * 12.0));
+                k = 0;
+                while (k < nk) {
+                    ang = ((k * 360.0) / nk);
+                    vx = (q.get(0) + (r * Geo.cosd(ang)));
+                    vy = (q.get(1) + (r * Geo.sind(ang)));
+                    ok = AutoRoute.inNetZone(d, nm, vx, vy);
+                    ly = 0;
+                    while (ok and (ly < nl)) { if (not Obs.free(oid, ly, ni, vx, vy, vx, vy, (viaD / 2.0), clr, 0)) { ok = false; } ly++; }
+                    if (ok) { cands.add([vx, vy]); }
+                    k++;
+                }
+                ring++;
+            }
+            tries = 0;
+            for cv in cands {
+                if (tries < 6) {
+                    tries++;
+                    c = {"ni": ni, "net": nm, "ax": q.get(0), "ay": q.get(1), "bx": cv.get(0), "by": cv.get(1), "am": pm, "bm": Mx.shl(1, pl), "len": Geo.dist(q.get(0), q.get(1), cv.get(0), cv.get(1)),
+                         "pri": 3, "pa": [pi, num], "pb": [pi, num], "key": 0.0, "done": true, "w0": AutoRoute.pourW(d, nm)};
+                    st.set("who", "plane-stitch");
+                    if (AutoRoute.routeOne(d, st, c)) {
+                        d.get("vias").add({"x": cv.get(0), "y": cv.get(1), "dia": viaD, "drill": viaDr, "net": nm});
+                        Obs.addCircle(oid, 2, -1, ni, clr, cv.get(0), cv.get(1), (viaD / 2.0), 0);
+                        Obs.build(oid, 3.0);
+                        tries = 100;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Pour pads the stitch could not join (no room for a via beside a fine-pitch pin): routed as ordinary connections to the nearest copper of
 // their net that the ratsnest names (a pad, a trace or the pour island), with the A* router, vias allowed. The pours are refilled after every
 // round, since new copper may cut them.
@@ -1207,36 +1275,57 @@ fn planeJoin(d: Data, st: Data) {
     pass = 0;
     seen = {};
     open0 = -1;
+    t0 = Host.ticks();
+    Zones.fillAll(d);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    cur = Rats.compute(d).length();
     while (pass < 3) {
-        Zones.fillAll(d);
-        Sync.afterBoard(d);
-        Drc.buildObs(d, oid, tbl);
         rr = [];
         for r in Rats.compute(d) { if (AutoRoute.inAnyZone(d, Net.netName(d, r.get(4)))) { rr.add(r); } }
         if (open0 < 0) { open0 = rr.length(); }
-        if (rr.length() == 0) { pass = 3; } else {
-            g = 0;
-            for r in rr {
-                c = AutoRoute.mkConn(d, tbl, r);
-                key = J([c.get("net"), "|", c.get("pa"), "|", c.get("pb")]);
-                if (not seen.has(key)) {
-                    seen.set(key, true);
-                    tried++;
-                    st.set("who", "plane-join");
-                    if (AutoRoute.routeOne(d, st, c)) { g++; Sync.afterBoard(d); }
+        g = 0;
+        for r in rr {
+            c = AutoRoute.mkConn(d, tbl, r);
+            key = J([c.get("net"), "|", c.get("pa"), "|", c.get("pb")]);
+            if ((not seen.has(key)) and ((Host.ticks() - t0) < 120000.0)) {
+                seen.set(key, true);
+                tried++;
+                st.set("who", "plane-join");
+                // stub-and-via at either pad, else a route to the other end; each kept only when the refilled board has fewer open
+                // connections with it (new copper may cut the pours)
+                kept = false;
+                sk = 0;
+                while ((not kept) and (sk < 3)) {
+                    snap = AutoRoute.snapshot(d);
+                    done = false;
+                    if (sk < 2) {
+                        pe = c.get("pa");
+                        if (sk == 1) { pe = c.get("pb"); }
+                        pk9 = J([pe.get(0), ".", pe.get(1)]);
+                        if (not seen.has(pk9)) { seen.set(pk9, true); done = stitchRoute(d, st, pe.get(0), pe.get(1), c.get("ni")); }
+                    } else { done = AutoRoute.routeOne(d, st, c); }
+                    if (done) {
+                        Zones.fillAll(d);
+                        Sync.afterBoard(d);
+                        now = Rats.compute(d).length();
+                        if (now < cur) { cur = now; g++; kept = true; } else { AutoRoute.restore(d, snap); Zones.fillAll(d); Sync.afterBoard(d); }
+                        Drc.buildObs(d, oid, tbl);
+                    }
+                    sk++;
                 }
             }
-            got = (got + g);
-            if (g == 0) { pass = 3; }
-            pass++;
         }
+        got = (got + g);
+        if (g == 0) { pass = 3; }
+        pass++;
     }
     Zones.fillAll(d);
     Sync.afterBoard(d);
     Drc.buildObs(d, oid, tbl);
     left = 0;
     for r in Rats.compute(d) { if (AutoRoute.inAnyZone(d, Net.netName(d, r.get(4)))) { left++; } }
-    st.get("log").add(J(["plane join: ", open0, " pour connections open, ", tried, " tried, ", got, " routed, ", left, " open after"]));
+    st.get("log").add(J(["plane join: ", open0, " pour connections open, ", tried, " tried, ", got, " kept, ", left, " open after, ", Mx.fmt(((Host.ticks() - t0) / 1000.0), 1), " s"]));
     return got;
 }
 
@@ -1477,7 +1566,9 @@ fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
     while ((pass < 2) and (Rats.compute(d).length() > 0)) {
         Hm.free(st.get("tbl"));
         lg = st.get("log");
-        st = init(d, u, preset(AutoRoute.scopeOpts(scope, opts)));
+        o2 = preset(AutoRoute.scopeOpts(scope, opts));
+        o2.set("portfolio", false);
+        st = init(d, u, o2);
         while (step(d, st, 400.0) < 1.0) { }
         lg.add("second pass:");
         for ln in st.get("log") { lg.add(ln); }

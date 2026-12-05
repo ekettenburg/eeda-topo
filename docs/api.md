@@ -20,8 +20,12 @@ TopoRoute.pfVariantPublic(opts, k)             the k-th portfolio variant of opt
 | `negIters`, `negMs` | negotiated pass limits |
 | `untangle`, `viaCost`, `hw` | what the portfolio variants change |
 | `drcLog` | print DRC messages as they are found |
+| `pfQuality` (`"off"`), `pfQSecs`, `pfSecs` | quality variants after a complete result; time budgets (s) of the quality and open portfolios |
+| `noPlaneFanout`, `noPlaneJoin`, `noTidy`, `noLeftRip`, `pfanFine` | switch the plane fan-out / plane join / tidy / leftover rip-up off; pad size counted as fine pitch (0.5 mm) |
 | `fixedNames` | set by `begin`; nets whose copper must not be touched |
 
-`EEDA_UW` (environment) scales the unit width used by the planner (default 1.0).
+`EEDA_UW` (environment) scales the unit width used by the planner (default 1.0). The bench reads `EEDA_TOPO_OPTS` (a JSON object merged into
+`opts`; note the preset treats `false` as unset, use the `no...` switches), `EEDA_TOPO_LOG=1` (print the router log) and `EEDA_TOPO_DBG=1`
+(DRC count after each stage).
 
 The result `st` has `st.get("log")` (list of lines: phase times, portfolio variants, counts).
