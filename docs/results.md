@@ -1,5 +1,22 @@
 # Results
 
+2026-12-05 (evening), `scripts/run-parallel.sh -j 2`, mode all: traces drawn from an exact funnel through the gate windows (WeaveEngine 13.1), corners as arcs on tangents, no relaxation
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs   
+coldfire          all             95      478      478     0      384    7643.1    0      100    1234.4 
+hackrf-one        all             89.8    951      953     2      585    7132.5    0      100    1478.2 
+lily58-pro        all             100     311      311     0      72     3808.2    0      100    533.3  
+pic-programmer    all             100     86       86      0      0      1394.3    0      100    11.2   
+mean score 96.2 over 4 run(s)
+```
+
+coldfire is complete for the first time (all 478 connections, plane pads included; DRC 0). Before, the relaxation started at the gate midpoints and
+settled in zigzags that crossed their neighbours even where the gate order was consistent: of 411 planned pieces, 156 met another and 128 had over 100 points;
+drawn from the funnel, 83 meet another (mostly a few hundredths of a millimetre short of what they owe) and 11 have over 100 points. One variant on coldfire:
+3 open, 700 s before; 1 open, 570 s after. The layer pull (option `layerPull`: discs at each other's nearest point, up to 4 rounds) did not reduce the conflicts and
+stays off.
+
 2026-12-05 (latest), `scripts/run-parallel.sh -j 2`, mode all: rip-up and reroute (the ripped copper is routed again before the rip is judged), disc repair of taut traces, pour zones restored between portfolio variants
 
 ```

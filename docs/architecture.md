@@ -16,7 +16,9 @@ returns progress 0..1 so the editor stays responsive. `Topo` (src/Topo.cmm, nati
      loses most from being late goes first).
    * `DETFIRST`: connections whose best candidate has no conflict are committed first, deterministically, before the contested ones.
 3. **detail**: each planned corridor is realised by the exact-clearance A* restricted to that corridor (one layer, no vias), then pulled
-   taut with the native `mlTrace` (rubber band around obstacle corners, with clearance).
+   taut with the native `mlTrace`: the shortest path through each gate's window (the part of the gate left after what the wire owes each end,
+   wires nested inside included) by the funnel algorithm, each run of corners round one vertex drawn as an arc on tangents, and any straight run
+   that cuts the disc of a vertex it passes wrapped round it (WeaveEngine 13.1). `EEDA_FUNNEL=1`/`EEDA_NOFUNNEL` bring back the old relaxation.
 4. **repair rounds**: connections that failed detail, or conflicted, are ripped and replanned with `demote` (the connection gives way: it
    may go to another layer, or later) up to `repMax()` rounds; vias go to reserved sites (`reserveSites`).
 5. **leftover**: what still does not fit goes to the A* router from `router/`, connection by connection; what that leaves open gets a rip-up

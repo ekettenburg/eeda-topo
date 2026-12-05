@@ -3,7 +3,7 @@
 Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md when a number changes.
 
 ## Quality (score)
-- [ ] latest: mean 94.8 (docs/results.md, 2026-12-05): coldfire 2 open (352 vias), hackrf-one 2 open (636 vias), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
+- [ ] latest: mean 96.2 (docs/results.md, 2026-12-05 evening): coldfire complete (384 vias), hackrf-one 2 open (585 vias, 1478 s), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
 - [ ] coldfire: MCU pads blocked once their neighbours fan out: rip up the neighbours around a blocked pad and renegotiate; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
 - [ ] hackrf-one: 3-6 open (run-to-run variance from time limits) (DBGEN signal + plane joins), DRC 0; 1172 s with the portfolio (limit 1800); WeaveEngine completes 545/545
 - [x] vias: lily58-pro 52 vs WeaveEngine 95 (quality portfolio)
@@ -18,14 +18,11 @@ reserved via sites, untangle (only in portfolio variant 3), exit windows, per-tr
 rip-up and reroute judged after the ripped copper is rerouted, plane fan-out after/before routing, portfolio variants.
 
 Realisation (the biggest gap: most failed taut traces hit other taut traces, see the "first hits" log)
-- [ ] **pull a whole layer's traces tight together** (13.1/13.2): realise every wire of a layer from the topology in one pass,
+- [ ] **pull a whole layer's traces tight together** (13.1/13.2; tried 2026-12-05 as `layerPull` with discs at the other trace's nearest point: conflicts went up each round, off; next try: Weave's rule, the discs the other trace is pulled against on its far side): realise every wire of a layer from the topology in one pass,
   DRC-check the layer, give each offending trace the discs the other trace was pulled against at that spot, pull the layer
   again (up to 4 times) and keep the best. Today each trace is pulled alone against the copper committed before it, in commit
   order, so neighbours disagree, and a failed trace falls to the A* corridor / A* router instead of staying topological
-- [ ] **exact funnel with discs** (13.1, `kernel.pull`) in place of the iterative relaxation in `mlTrace`: two taut strings that
-  may touch discs of either side, tangents between discs, arcs drawn round the outside in steps of 6 degrees or less, U-turns allowed by
-  the angle the wire's triangles sweep at a vertex. Wires against the same vertices then come out parallel/concentric by
-  construction, so wires that fit by capacity never collide
+- [x] exact funnel through the gate windows, corners as arcs, chords wrapped round the discs they cut (done 2026-12-05, default; coldfire complete). Still open from 13.1: two strings that touch discs of either side, U-turns
 - [ ] discs where a foreign wire leaves its pad (13.1), with the second and third pull once those points are known
 - [ ] trace ends that press against a pad-edge corner hop to the next edge round the pad (`terminals.straighten`, up to 8 rounds)
 - [ ] what is still wrong after repair goes back to topological rip-up (gates marked, history added), not to the A* router (13.2)

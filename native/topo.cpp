@@ -553,7 +553,7 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
             moved = std::max(moved, d2(np, q.p)); q.p = np; } if (moved < 1e-6) break; } };
     // exact start (WeaveEngine's funnel, 13.1): the shortest path from S to G through every gate's window [A, B]; the relaxation then only
     // has the discs to wrap. Started from the gate midpoints, the relaxation could settle in a zigzag that crossed neighbouring wires.
-    static const bool nofun = getenv("EEDA_FUNNEL") == nullptr;   // opt-in while measured
+    static const bool nofun = getenv("EEDA_NOFUNNEL") != nullptr || (getenv("EEDA_FUNNEL") && atoi(getenv("EEDA_FUNNEL")) == 0);
     bool funneled = false, skipRelax = false;
     if (!nofun) {
         auto cr = [](V2 a, V2 b, V2 c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); };
@@ -582,7 +582,7 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
                     else { path.push_back(rgt); pidx.push_back(ri); pside.push_back(2); apex = rgt; ai = ri; lft = apex; li = ai; i = ai; continue; } }
             }
             path.push_back(G); pidx.push_back(m + 1); pside.push_back(0);
-            static const bool direct = getenv("EEDA_FUNNEL") && atoi(getenv("EEDA_FUNNEL")) >= 2;
+            static const bool direct = !(getenv("EEDA_FUNNEL") && atoi(getenv("EEDA_FUNNEL")) == 1);   // default: drawn from the funnel; EEDA_FUNNEL=1 only starts the relaxation there
             if (direct) {
                 // each corner is the end of a window, on the disc round its gate end (radius: what the wire owes that vertex); runs of corners
                 // round one vertex become one arc, entered and left on tangents
