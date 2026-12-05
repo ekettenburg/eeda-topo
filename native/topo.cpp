@@ -551,8 +551,46 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
             if (q.kind == 1) { const GI& g = gi[q.gate]; double dx = g.B.x - g.A.x, dy = g.B.y - g.A.y, l2 = dx * dx + dy * dy; double t = l2 > 1e-18 ? ((np.x - g.A.x) * dx + (np.y - g.A.y) * dy) / l2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t; np = V2{g.A.x + t * dx, g.A.y + t * dy}; }
             else if (q.kind == 2) { double dd = d2(np, q.c); if (dd < q.r) { if (dd < 1e-9) np = V2{q.c.x + q.r, q.c.y}; else np = V2{q.c.x + (np.x - q.c.x) * q.r / dd, q.c.y + (np.y - q.c.y) * q.r / dd}; } }
             moved = std::max(moved, d2(np, q.p)); q.p = np; } if (moved < 1e-6) break; } };
+    // exact start (WeaveEngine's funnel, 13.1): the shortest path from S to G through every gate's window [A, B]; the relaxation then only
+    // has the discs to wrap. Started from the gate midpoints, the relaxation could settle in a zigzag that crossed neighbouring wires.
+    static const bool nofun = getenv("EEDA_FUNNEL") == nullptr;   // opt-in while measured
+    bool funneled = false;
+    if (!nofun) {
+        auto cr = [](V2 a, V2 b, V2 c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); };
+        std::vector<V2> PL(m + 2), PR(m + 2); PL[0] = PR[0] = S; PL[m + 1] = PR[m + 1] = G; bool okf = true;
+        for (int i = 0; i < m; i++) { V2 w3; int t = steps[i].tri; bool have = false;
+            if (t >= 0) { const Tri& tt = T->tr[t]; for (int c = 0; c < 3; c++) if (tt.v[c] != gi[i].v0 && tt.v[c] != gi[i].v1) { w3 = vpt(tt.v[c]); have = true; } }
+            if (!have) w3 = G;
+            double o = cr(gi[i].p0, gi[i].p1, w3); if (fabs(o) < 1e-12) { okf = false; break; }
+            // travel goes to the w3 side of p0->p1: if w3 is left of p0->p1, p0 is on the left of the travel
+            if (o > 0) { PL[i + 1] = gi[i].A; PR[i + 1] = gi[i].B; } else { PL[i + 1] = gi[i].B; PR[i + 1] = gi[i].A; } }
+        if (okf) {
+            std::vector<V2> path; std::vector<int> pidx; path.push_back(S); pidx.push_back(0);
+            V2 apex = S, lft = S, rgt = S; int ai = 0, li = 0, ri = 0; int guard = 0;
+            for (int i = 1; i <= m + 1 && guard < 100000; i++, guard++) {
+                V2 pl = PL[i], pr = PR[i];
+                // right side
+                if (cr(apex, rgt, pr) >= 0) {
+                    if ((apex.x == rgt.x && apex.y == rgt.y) || cr(apex, lft, pr) < 0) { rgt = pr; ri = i; }
+                    else { path.push_back(lft); pidx.push_back(li); apex = lft; ai = li; rgt = apex; ri = ai; i = ai; continue; } }
+                // left side
+                if (cr(apex, lft, pl) <= 0) {
+                    if ((apex.x == lft.x && apex.y == lft.y) || cr(apex, rgt, pl) > 0) { lft = pl; li = i; }
+                    else { path.push_back(rgt); pidx.push_back(ri); apex = rgt; ai = ri; lft = apex; li = ai; i = ai; continue; } }
+            }
+            path.push_back(G); pidx.push_back(m + 1);
+            // put each gate point where the path crosses its window
+            size_t k = 0;
+            for (int i = 0; i < m; i++) { int pi = i + 1; while (k + 1 < pidx.size() && pidx[k + 1] < pi) k++;
+                V2 q; if (k + 1 < pidx.size() && pidx[k + 1] == pi) q = path[k + 1]; else if (k + 1 < pidx.size()) {
+                    V2 a = path[k], b = path[k + 1], c = gi[i].A, dd = gi[i].B; double den = (b.x - a.x) * (dd.y - c.y) - (b.y - a.y) * (dd.x - c.x);
+                    double t = 0.5; if (fabs(den) > 1e-15) { t = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / den; } t = t < 0 ? 0 : t > 1 ? 1 : t;
+                    q = V2{c.x + t * (dd.x - c.x), c.y + t * (dd.y - c.y)}; } else q = P[pi].p;
+                P[pi].p = q; }
+            funneled = true; }
+    }
     for (int round = 0; round < 10; round++) {
-        relax(round == 0 ? 120 : 40);
+        relax(round == 0 ? (funneled ? 0 : 120) : 40);
         bool added = false;
         for (size_t i = 0; i + 1 < P.size() && P.size() < 600; i++) { int tri = (P[i].kind == 1) ? P[i].tri : P[i].tri; if (P[i].kind == 0 || tri < 0) continue; int gidx = -1;
             // the triangle of this segment is the one after the last gate point before it
