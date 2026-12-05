@@ -23,14 +23,14 @@ returns progress 0..1 so the editor stays responsive. `Topo` (src/Topo.cmm, nati
    and re-route on this board (`AutoRoute.ripup`) before the negotiated A* (PathFinder style), which may otherwise replace the whole result
    by a from-scratch A* routing with many more vias; then AutoRoute's own finish (prune, taper, stitch) runs.
 6. **plane fan-out / plane join** (`planeFanout`, `planeJoin`): with `latePlane`, the fine-pitch pads (≤ 0.5 mm) of pour nets whose pour
-   is on another layer get their escape via *before* any signal is routed (along the pad's axis, inward first), since a fine-pitch row
+   is on another layer get their escape via *before* any signal is routed (along the pad's axis, inward first; else a dog-leg: out along the axis, then to a via off the line), since a fine-pitch row
    has no room left once the signals fan out; after the A* finish, pour pads the stitch could not join are routed pad-to-pad with the A*
    router and the pours are refilled.
 7. **tidy**: collinear runs of A* staircases are merged. The core's connectivity (`Sync.retag`, `Rats`) tests a track end against a pad's
    bounding *rectangle*, also for round pads, so a staircase vertex that passes the corner of a round pad of another net (legally) would
    rename the whole route to that net (DRC errors, false joins). Merging removes those vertices; Sync then names the copper right.
 8. **portfolio** (Weave's variants): the board is restored and routed again with the next variant of the settings, and the best result is
-   kept. While connections stay open: `pfVariant` (planes with the signals, dearer via, ...), by `(open signals*1e6 + open plane*1e5 + ...)`.
+   kept. While connections stay open: `pfVariant` (via cost 12, then planes with the signals, ...), by `(open*1e6 + drc*1e4 + ...)` (an open pour pad counts as an open signal).
    When the first variant routes every signal, *quality* variants follow (`pfQVariant`: via cost 20/40, Phase 1, ...) and the best by
    `drc*1e4 + 1000*(ln(vias+1) + ln(length))` is kept, i.e. vias and length weighed relative to each other as the score weighs them, a DRC
    message worse than any of them. Both stop when the next variant would not end within the budget (`pfSecs` 1300 s open, `pfQSecs` 600 s

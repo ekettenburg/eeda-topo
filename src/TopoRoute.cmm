@@ -36,8 +36,10 @@ fn pfVariant(base: Data, k: Int) -> Data {
     o = {};
     for key in base.keys() { o.set(key, base.get(key)); }
     // the base (variant 0) is the preset below; the others change one thing each
-    if (k == 1) { o.set("latePlane", false); o.set("through", false); }
-    if (k == 2) { o.set("viaCost", 12.0); }
+    // a dearer via first: it beat the classic order (planes routed with the signals) on coldfire and hackrf-one, and the open budget
+    // usually leaves room for one variant only
+    if (k == 1) { o.set("viaCost", 12.0); }
+    if (k == 2) { o.set("latePlane", false); o.set("through", false); }
     if (k == 3) { o.set("viaCost", 3.0); o.set("untangle", true); }
     if (k == 4) { o.set("hw", 1.5); }
     if (k == 5) { o.set("hw", 1.25); }
