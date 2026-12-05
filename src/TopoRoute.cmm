@@ -815,7 +815,7 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
             if (xi == 3) { xm = 0.3; }
             tp = Topo.mlTrace(st.get("tML"), ci, pk, sx, sy, ex, ey, w, clr, xm);
             if (tp.length() >= 4) {
-                tp = pull(st.get("oid"), ly, c.get("ni"), tp, (w / 2.0), clr);
+                if (st.get("opts").get("noPull") != true) { tp = pull(st.get("oid"), ly, c.get("ni"), tp, (w / 2.0), clr); }
                 good = true;
                 ti = 0;
                 while (good and ((ti + 3) < tp.length())) {
@@ -855,6 +855,7 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
         }
         grow = 0.5;
         tries = 0;
+        if (st.get("opts").get("noCorridor") == true) { tries = 3; }
         while ((not got) and (tries < 3)) {
             corr = corridorOf(pc, grow, w, sx, sy, ex, ey);
             r = Route.corridor(st.get("oid"), d.get("layers"), c.get("ni"), clr, (w / 2.0), (viaD / 2.0), clr, sx, sy, Mx.shl(1, ly), ex, ey, Mx.shl(1, ly), 2.0, pitch, corr, true, 400000);
