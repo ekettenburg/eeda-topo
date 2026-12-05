@@ -583,7 +583,7 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
             }
             path.push_back(G); pidx.push_back(m + 1); pside.push_back(0);
             static const bool direct = getenv("EEDA_FUNNEL") && atoi(getenv("EEDA_FUNNEL")) >= 2;
-            if (direct && M->xd.empty()) {
+            if (direct) {
                 // each corner is the end of a window, on the disc round its gate end (radius: what the wire owes that vertex); runs of corners
                 // round one vertex become one arc, entered and left on tangents
                 struct Cn { V2 c; double r; std::vector<V2> pts; };
@@ -608,6 +608,24 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
                     int stp = std::max(1, (int)ceil(fabs(sw) / (8.0 * M_PI / 180.0))); double rr = G0.r * 1.0002, rm = rr / cos(fabs(sw) / stp / 2.0);
                     for (int q = 0; q <= stp; q++) { double ang = an[0] + sw * q / stp; double rad = (q == 0 || q == stp) ? rr : rm; res.push_back(V2{G0.c.x + rad * cos(ang), G0.c.y + rad * sin(ang)}); } }
                 res.push_back(G);
+                // a straight run past a vertex it does not bend round can still cut that vertex's disc (a chord): wrap it round the disc
+                { std::vector<std::pair<V2, double>> vd; std::map<int, double> vr;
+                  for (int i = 0; i < m; i++) { if (gi[i].r0 > 0) { double r = d2(gi[i].A, gi[i].p0); if (r > vr[gi[i].v0]) vr[gi[i].v0] = r; } if (gi[i].r1 > 0) { double r = d2(gi[i].B, gi[i].p1); if (r > vr[gi[i].v1]) vr[gi[i].v1] = r; } }
+                  for (auto& kv : vr) if (kv.second > 1e-6) vd.push_back({vpt(kv.first), kv.second});
+                  for (size_t xk = 0; xk + 2 < M->xd.size(); xk += 3) vd.push_back({V2{M->xd[xk], M->xd[xk + 1]}, M->xd[xk + 2]});
+                  { int nfix = 0;
+                    for (size_t i = 0; i + 1 < res.size() && nfix < 400; i++) { bool fixed = false; V2 a = res[i], b = res[i + 1];
+                        double bx0 = std::min(a.x, b.x), bx1 = std::max(a.x, b.x), by0 = std::min(a.y, b.y), by1 = std::max(a.y, b.y);
+                        for (auto& dv : vd) { if (dv.first.x < bx0 - dv.second || dv.first.x > bx1 + dv.second || dv.first.y < by0 - dv.second || dv.first.y > by1 + dv.second) continue; V2 foot; double dist = segDist(a, b, dv.first, &foot); double r = dv.second; if (dist >= r - 2e-4) continue;
+                            V2 cc = dv.first; double da = d2(a, cc), db = d2(b, cc); if (da <= r * 1.0001 || db <= r * 1.0001) continue;
+                            double fa = (dist < 1e-9) ? atan2(-(b.x - a.x), (b.y - a.y)) : atan2(foot.y - cc.y, foot.x - cc.x);
+                            double aa = atan2(a.y - cc.y, a.x - cc.x), ab = atan2(b.y - cc.y, b.x - cc.x), ha = acos(r / da), hb = acos(r / db);
+                            double ta = (fabs(angDiff(aa + ha, fa)) < fabs(angDiff(aa - ha, fa))) ? aa + ha : aa - ha;
+                            double tb = (fabs(angDiff(ab + hb, fa)) < fabs(angDiff(ab - hb, fa))) ? ab + hb : ab - hb;
+                            double sweep = angDiff(tb, ta); int steps = std::max(1, (int)ceil(fabs(sweep) / (8.0 * M_PI / 180.0))); double rr = r * 1.0002, rm = rr / cos(fabs(sweep) / steps / 2.0);
+                            std::vector<V2> ins; for (int k = 0; k <= steps; k++) { double ang = ta + sweep * k / steps; double rad = (k == 0 || k == steps) ? rr : rm; ins.push_back(V2{cc.x + rad * cos(ang), cc.y + rad * sin(ang)}); }
+                            res.insert(res.begin() + i + 1, ins.begin(), ins.end()); fixed = true; nfix++; break; }
+                        if (fixed) i--; } } }
                 P.clear(); for (auto& q : res) P.push_back(BPt{q, 0, -1, {0, 0}, 0, -1});
                 funneled = true; skipRelax = true;
             }
