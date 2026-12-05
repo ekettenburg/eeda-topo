@@ -334,6 +334,7 @@ struct Ph1 { std::vector<Ph1Conn> c; std::vector<float> demand; std::vector<std:
     std::vector<Barrier> bars; std::vector<std::vector<GPath>> pools; bool barBuilt = false;
     double msGen = 0, msSel = 0; long nCand = 0, nPairs = 0, placedCorr = 0, placedWide = 0, placedFree = 0, placeFail = 0; };
 struct ML {
+    std::vector<double> xd;   // extra discs (x, y, r)* for the next traces: copper a trace met that its own triangles do not show (repair, WeaveEngine 13.2)
     double clrG = 0; double curW = 0;   // clearance of the build, trace width of the connection being searched
     std::vector<float> connW;   // trace width per connection (mixed widths: wires on a gate owe each other clearance plus half of each width)
     long capExp = 0;   // strict searches give up after this many expansions (0: no limit); the relaxed search then finds what is in the way
@@ -557,6 +558,7 @@ static bool mlTrace(ML* M, int ci, int kpiece, V2 S, V2 G, double w, double clr,
             // the triangle of this segment is the one after the last gate point before it
             int j = (int)i; while (j >= 0 && P[j].kind != 1) j--; if (j < 0) continue; gidx = P[j].gate; if (gidx + 1 >= m) continue;
             discsOf(gidx, ds);
+            for (size_t xk = 0; xk + 2 < M->xd.size(); xk += 3) ds.push_back({V2{M->xd[xk], M->xd[xk + 1]}, M->xd[xk + 2]});
             for (auto& dv : ds) { V2 foot; double dist = segDist(P[i].p, P[i + 1].p, dv.first, &foot); if (dist < dv.second - 1e-5) { V2 dir{foot.x - dv.first.x, foot.y - dv.first.y}; double dl = fhypot(dir.x, dir.y);
                     if (dl < 1e-9) { V2 sd{P[i + 1].p.x - P[i].p.x, P[i + 1].p.y - P[i].p.y}; double sl = fhypot(sd.x, sd.y); if (sl < 1e-12) continue; dir = V2{-sd.y / sl, sd.x / sl}; dl = 1; }
                     // the taut path round the disc between the segment's ends: tangent from each end, joined by an arc of short chords
@@ -1211,6 +1213,12 @@ CmmValue Topo_mlTrace(CmmValue self, CmmValue mv, CmmValue civ, CmmValue kv, Cmm
     (void)self; CmmValue out = cmm_new_list(); ML* M = MLp(mv); if (!M) return out; int ci = (int)I(civ); if (ci < 0 || (size_t)ci >= M->conns.size()) return out; std::vector<V2> pts;
     if (!mlTrace(M, ci, (int)I(kv), V2{F(sxv), F(syv)}, V2{F(gxv), F(gyv)}, F(wv), F(clrv), F(exv), M->conns[ci].net, pts)) return out;
     for (auto& q : pts) { cmm_list_add(out, cmm_float(q.x)); cmm_list_add(out, cmm_float(q.y)); } return out;
+}
+// setDiscs(ml, [x, y, r, ...]) -> the extra discs every following trace keeps out of (an empty list clears them)
+CmmValue Topo_mlSetDiscs(CmmValue self, CmmValue mv, CmmValue lv) {
+    (void)self; ML* M = MLp(mv); if (!M) return cmm_empty(); M->xd.clear();
+    if (lv.tag == CV_LIST) for (int64_t i = 0; i < lv.list->len; i++) M->xd.push_back(F(lv.list->items[i]));
+    return cmm_empty();
 }
 // check(ml) -> [corner invariant violations, gates over capacity] summed over layers
 CmmValue Topo_mlCheck(CmmValue self, CmmValue mv) {

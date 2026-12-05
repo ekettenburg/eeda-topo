@@ -256,6 +256,7 @@ fn init(d: Data, u: Data, opts: Data) -> Data {
     st.set("cLog", []);
     st.set("who", "init");
     st.set("tTraceBad", 0);
+    st.set("tRepaired", 0);
     st.set("tG1", 0);
     st.set("tG2", 0);
     st.set("tG3", 0);
@@ -833,6 +834,37 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
             }
             xi++;
         }
+        // repair (WeaveEngine 13.2): the trace met copper its own triangles do not show (a wire drawn round a vertex outside them, a via in the
+        // next triangle); it takes a disc at each such spot, a clearance wider than what is there, and is pulled again
+        if ((not got) and (st.get("opts").get("noDiscRepair") != true)) {
+            xd = [];
+            rr = 0;
+            while ((not got) and (rr < 5)) {
+                tp = Topo.mlTrace(st.get("tML"), ci, pk, sx, sy, ex, ey, w, clr, 0.03);
+                if (tp.length() < 4) { rr = 5; } else {
+                    if (st.get("opts").get("noPull") != true) { tp = pull(st.get("oid"), ly, c.get("ni"), tp, (w / 2.0), clr); }
+                    nd0 = xd.length();
+                    ti = 0;
+                    while ((ti + 3) < tp.length()) {
+                        if (not Obs.free(st.get("oid"), ly, c.get("ni"), tp.get(ti), tp.get((ti + 1)), tp.get((ti + 2)), tp.get((ti + 3)), (w / 2.0), clr, -1)) {
+                            hitDiscs(d, ly, nm, tp.get(ti), tp.get((ti + 1)), tp.get((ti + 2)), tp.get((ti + 3)), w, clr, xd);
+                        }
+                        ti = (ti + 2);
+                    }
+                    if (xd.length() == nd0) {
+                        vias = [];
+                        if (not last) { vias.add([ex, ey]); }
+                        st.set("who", J(["taut repaired ", rr]));
+                        AutoRoute.commit(d, st, c, {"segs": [[ly, tp]], "vias": vias});
+                        got = true;
+                        st.set("tTrace", (st.get("tTrace") + 1));
+                        st.set("tRepaired", (st.get("tRepaired") + 1));
+                    } else { Topo.mlSetDiscs(st.get("tML"), xd); }
+                }
+                rr++;
+            }
+            Topo.mlSetDiscs(st.get("tML"), []);
+        }
         if (not got) {
             st.set("tTraceBad", (st.get("tTraceBad") + 1));
             bx9 = ((sx + ex) / 2.0);
@@ -894,6 +926,54 @@ fn detailOne(d: Data, st: Data, ci: Int) -> Bool {
         return false;
     }
     return true;
+}
+
+// discs for the copper of other nets that segment a-b (a trace of net nm, width w, on layer ly) comes too close to: at the point of that
+// copper nearest the segment, radius what the trace owes it. Tracks and vias of the board as drawn so far.
+fn hitDiscs(d: Data, ly: Int, nm: String, ax: Float, ay: Float, bx: Float, by: Float, w: Float, clr: Float, out: List) {
+    lname = Doc.copperNames(d).get(ly);
+    for t in d.get("tracks") {
+        if ((t.get("layer") == lname) and (t.get("net") != nm)) {
+            need = ((clr + (w / 2.0)) + ((t.get("w") / 2.0) + 0.01));
+            if (Geo.segSeg(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"), ax, ay, bx, by) < need) {
+                // nearest point of the track to the segment: the best of the track's ends and the projections of samples of the segment
+                bpx = t.get("x1");
+                bpy = t.get("y1");
+                bd = Geo.ptSeg(bpx, bpy, ax, ay, bx, by);
+                k = 0;
+                while (k <= 8) {
+                    f = (k / 8.0);
+                    sxx = (ax + (f * (bx - ax)));
+                    syy = (ay + (f * (by - ay)));
+                    q = nearestOn(t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2"), sxx, syy);
+                    dq = Geo.ptSeg(q.get(0), q.get(1), ax, ay, bx, by);
+                    if (dq < bd) { bd = dq; bpx = q.get(0); bpy = q.get(1); }
+                    k++;
+                }
+                if (Geo.ptSeg(t.get("x2"), t.get("y2"), ax, ay, bx, by) < bd) { bpx = t.get("x2"); bpy = t.get("y2"); }
+                out.add(bpx);
+                out.add(bpy);
+                out.add((need + 0.02));
+            }
+        }
+    }
+    for v in d.get("vias") {
+        if (v.get("net") != nm) {
+            need = ((clr + (w / 2.0)) + ((v.get("dia") / 2.0) + 0.01));
+            if (Geo.ptSeg(v.get("x"), v.get("y"), ax, ay, bx, by) < need) { out.add(v.get("x")); out.add(v.get("y")); out.add((need + 0.02)); }
+        }
+    }
+}
+
+fn nearestOn(x1: Float, y1: Float, x2: Float, y2: Float, px: Float, py: Float) -> List {
+    dx = (x2 - x1);
+    dy = (y2 - y1);
+    l2 = ((dx * dx) + (dy * dy));
+    if (l2 < 0.000000001) { return [x1, y1]; }
+    t = ((((px - x1) * dx) + ((py - y1) * dy)) / l2);
+    if (t < 0.0) { t = 0.0; }
+    if (t > 1.0) { t = 1.0; }
+    return [(x1 + (t * dx)), (y1 + (t * dy))];
 }
 
 fn repMax() -> Int {
@@ -1140,7 +1220,7 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         st.set("liveMsg", J(["routing planned corridors ", st.get("tpos"), " of ", n]));
         Doc.touch(d);
         if ((st.get("tpos") >= n) and (not empty(Sys.env("EEDA_TOPO_DBG")))) { Console.println(J(["DBG drc after detail round ", st.get("tRepair"), ": ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
-        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
+        if (st.get("tpos") >= n) { st.get("log").add(J(["detail: taut traces ", st.get("tTrace"), " (", st.get("tRepaired"), " after disc repair) rejected ", st.get("tTraceBad"), " at ", Mx.fmt(((Host.ticks() - st.get("tT0")) / 1000.0), 1), " s"])); st.set("tpos", 0);
             // design-rule feedback (WeaveEngine 13.2): where the geometry could not be drawn, the capacity estimate was too high; lower it there, plan those again
             nrep = 0;
             if (st.get("tRepair") < repMax()) {

@@ -43,6 +43,7 @@ fn mlSetAlt(ml: Data, altStarts: List, altGoals: List) -> Data;
 fn mlEnds(ml: Data, ci: Data) -> List;
 fn mlUntangle(ml: Data, worth: Data, params: List) -> Data;
 fn mlTrace(ml: Data, ci: Data, piece: Data, sx: Data, sy: Data, gx: Data, gy: Data, w: Data, clr: Data, extra: Data) -> List;
+fn mlSetDiscs(ml: Data, discs: List) -> Data;
 fn mlSetWeight(ml: Data, w: Data);
 fn mlStats() -> List;
 fn mlSetCap(ml: Data, n: Data);
