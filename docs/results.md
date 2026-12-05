@@ -1,5 +1,20 @@
 # Results
 
+2026-12-05, `scripts/run-parallel.sh -j 2`, mode all, eeda-topo (default preset: plane fan-out/join, open portfolio within 1300 s, quality portfolio 600 s)
+
+```
+board             mode            score   routed   total   open   vias   length    drc    kept   secs   
+coldfire          all             88.5    470      478     8      317    7273.4    0      100    976.9  
+hackrf-one        all             89.7    950      953     3      600    6919.6    0      100    1172   
+lily58-pro        all             100     311      311     0      52     3844.6    0      100    545.8  
+pic-programmer    all             100     86       86      0      0      1403      0      100    7.5    
+mean score 94.5 over 4 run(s)
+```
+
+lily58-pro and pic-programmer are complete, so their time includes the quality portfolio (variants race for fewer vias / less length).
+
+Previous:
+
 2026-12-04, `scripts/run-parallel.sh`, mode all, eeda-topo (default preset, portfolio 2)
 
 ```

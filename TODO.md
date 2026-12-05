@@ -3,10 +3,11 @@
 Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md when a number changes.
 
 ## Quality (score)
-- [ ] latest: mean 91.9 (docs/results.md): coldfire 20 open (339 vias), hackrf-one 6 open (738 vias), lily58-pro and pic complete; counts include plane joins
+- [ ] latest: mean 94.5 (docs/results.md, 2026-12-05): coldfire 8 open (317 vias), hackrf-one 3 open (600 vias), lily58-pro (52 vias) and pic (0 vias) complete with bonus; counts include plane joins
 - [ ] coldfire: 2 signal opens left (DDAT0, AN6) and plane pads still open; WeaveEngine completes 313/313 (189 vias, 62 plane pads unjoined)
-- [ ] hackrf-one: 4 signal opens and clearance DRC (13); WeaveEngine completes 545/545
-- [ ] vias: lily58-pro 95-137 vs WeaveEngine 95; coldfire ~181 vs 189 (fine); hackrf ~380 reference
+- [ ] hackrf-one: 3 open (DBGEN signal + plane joins), DRC 0; 1172 s with the portfolio (limit 1800); WeaveEngine completes 545/545
+- [x] vias: lily58-pro 52 vs WeaveEngine 95 (quality portfolio)
+- [ ] vias; coldfire ~181 vs 189 (fine); hackrf ~380 reference
 - [ ] hand-routed baselines (originals from the upstream projects) so the bonus compares with hand routing
 - [ ] Freerouting baselines (reference/freerouting, needs a JDK)
 
@@ -23,7 +24,7 @@ Scores come from `scripts/run-parallel.sh`; put a dated line in docs/results.md 
 - [ ] group routing: order and length-match the nets of a selection together
 - [ ] region routing (selection rectangle): triangulate only the region plus a margin
 - [ ] incremental triangulation: update the triangles after one trace instead of a rebuild (interactive single trace under 100 ms)
-- [ ] memory: portfolio on hackrf-one peaks at several GB
+- [ ] memory: portfolio on hackrf-one peaks at ~5 GB (run with -j 2 on 16 GB)
 
 ## Infrastructure
 - [ ] CI: `tests/smoke.sh`, then `run-parallel.sh --min` on the small boards
