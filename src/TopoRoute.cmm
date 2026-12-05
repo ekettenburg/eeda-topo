@@ -1238,7 +1238,14 @@ fn rerouteRipped(d: Data, st: Data, before: Data, hist: List, keep: List) {
             if ((it < 12) and (not before.has(J([c2.get("net"), "|", c2.get("pa"), "|", c2.get("pb")])))) {
                 it++;
                 if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG   reroute ", c2.get("net"), " ", c2.get("pa"), "->", c2.get("pb")])); }
-                if (AutoRoute.routeOne(d, st, c2)) {
+                // a pour pad: a new stub to a via in its pour first (what was ripped was usually its escape), then a route
+                done = false;
+                if (AutoRoute.inAnyZone(d, c2.get("net"))) {
+                    done = stitchRoute(d, st, c2.get("pa").get(0), c2.get("pa").get(1), c2.get("ni"));
+                    if (not done) { done = stitchRoute(d, st, c2.get("pb").get(0), c2.get("pb").get(1), c2.get("ni")); }
+                }
+                if (not done) { done = AutoRoute.routeOne(d, st, c2); }
+                if (done) {
                     more = true;
                     keep.add(c2.get("ni"));
                 } else {
