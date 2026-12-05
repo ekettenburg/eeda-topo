@@ -157,6 +157,7 @@ fn pfNext(d: Data, st: Data) -> Bool {
     u = {"obs": Obs.create()};
     pff = st.get("pfFill");
     AutoRoute.restore(d, pb);
+    d.set("zones", AutoRoute.copyList(st.get("pfZones")));
     zi = 0;
     for zf in d.get("zones") { if (zi < pff.length()) { zf.set("filled", pff.get(zi)); } zi++; }
     d.set("fillRev", -1);
@@ -221,11 +222,15 @@ fn init(d: Data, u: Data, opts: Data) -> Data {
     pfBase = AutoRoute.snapshot(d);
     pfFill = [];
     for zf in d.get("zones") { pfFill.add(zf.get("filled")); }
+    // the zones as the caller gave them: AutoRoute.init adds automatic ground / rail pours to the board, and a later variant must start
+    // without them as the first did (else the plane fan-out also serves the automatic pours and the variants are not comparable)
+    pfZones = AutoRoute.copyList(d.get("zones"));
     pfl = "";
     if ((opts.get("latePlane") == true) and (opts.get("noPlaneFanout") != true)) { pfl = planeFanout(d, u, opts); }
     st = AutoRoute.init(d, u, opts);
     if (pfl != "") { st.get("log").add(pfl); }
     st.set("pfFill", pfFill);
+    st.set("pfZones", pfZones);
     st.set("pfBase", pfBase);
     st.set("pfU", u);
     st.set("pfIdx", 0);
@@ -1199,8 +1204,159 @@ fn step(d: Data, st: Data, ms: Float) -> Float {
         if ((st.get("opts").get("noTidy") != true) and (st.get("pjTidy") != true)) { st.set("pjTidy", true); tidy(d, st); Sync.afterBoard(d); }
         if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after plane join: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
         if (pfNext(d, st)) { return 0.05; }
+        // on the board the portfolio kept (once): rip-up and reroute of what is still open
+        if ((st.get("opts").get("noRipReroute") != true) and (st.get("rrDone") != true)) {
+            st.set("rrDone", true);
+            if (ripReroute(d, st) > 0) {
+                if (st.get("opts").get("noTidy") != true) { tidy(d, st); Sync.afterBoard(d); }
+                Zones.fillAll(d);
+                Sync.afterBoard(d);
+            }
+            if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG drc after rip-up and reroute: ", drcCount(d, st), " tracks ", d.get("tracks").length()])); }
+        }
     }
     return p9;
+}
+
+// Route again what a rip opened (every open connection not in `before`). A connection that has no hard path gets a soft search of its own
+// and rips what is in its way, except copper of the nets in `keep` (already rerouted in this attempt); what that opens joins the queue.
+// Bounded: at most 12 searches.
+fn rerouteRipped(d: Data, st: Data, before: Data, hist: List, keep: List) {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    Zones.fillAll(d);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    h2 = [];
+    for hv in hist { h2.add(hv); }
+    it = 0;
+    more = true;
+    while (more and (it < 12)) {
+        more = false;
+        for r2 in Rats.compute(d) {
+            c2 = AutoRoute.mkConn(d, tbl, r2);
+            if ((it < 12) and (not before.has(J([c2.get("net"), "|", c2.get("pa"), "|", c2.get("pb")])))) {
+                it++;
+                if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG   reroute ", c2.get("net"), " ", c2.get("pa"), "->", c2.get("pb")])); }
+                if (AutoRoute.routeOne(d, st, c2)) {
+                    more = true;
+                    keep.add(c2.get("ni"));
+                } else {
+                    for kn in keep { if (kn < h2.length()) { h2.set(kn, 1000.0); } }
+                    sr = AutoRoute.natArgs(d, st, c2, true, h2, 14.0, 1.0);
+                    tags = [];
+                    if (not empty(sr.get("segs"))) {
+                        for b in sr.get("blockers") {
+                            ok = ((b.get(0) != c2.get("ni")) and (not AutoRoute.isFixed(st, d, b.get(0))));
+                            for kn in keep { if (b.get(0) == kn) { ok = false; } }
+                            if (ok) { tags.add(b.get(1)); }
+                        }
+                    }
+                    if (not empty(Sys.env("EEDA_TOPO_DBG"))) { Console.println(J(["DBG     no hard path; soft ", (not empty(sr.get("segs"))), " rip ", tags.length()])); }
+                    if (tags.length() > 0) {
+                        AutoRoute.ripCopper(d, tags, AutoRoute.fixedOf(st));
+                        Sync.afterBoard(d);
+                        Drc.buildObs(d, oid, tbl);
+                        if (AutoRoute.routeOne(d, st, c2)) { keep.add(c2.get("ni")); more = true; }
+                        Zones.fillAll(d);
+                        Sync.afterBoard(d);
+                        Drc.buildObs(d, oid, tbl);
+                    }
+                }
+            }
+        }
+        Zones.fillAll(d);
+        Sync.afterBoard(d);
+        Drc.buildObs(d, oid, tbl);
+    }
+}
+
+// open connections of the board as keys (net|pad a|pad b)
+fn openKeys(d: Data) -> Data {
+    out = {};
+    for r in Rats.compute(d) { out.set(J([Net.netName(d, r.get(4)), "|", r.get(5), "|", r.get(6)]), true); }
+    return out;
+}
+
+// Rip-up and reroute. AutoRoute.ripup judges a rip right after the open connection is routed, before the copper it ripped is routed again,
+// so a rip almost never pays. Here, for each open connection (signal or pour pad): a soft search names the copper of other nets in the way,
+// that copper is ripped, the connection is routed, then every connection the rip opened is routed again (A*), the pours are refilled, and
+// the result is kept only when the board has fewer open connections. A rejected rip makes the nets in the way dearer (history), so the next
+// round tries other detours. Fixed (pre-existing) copper is never ripped.
+fn ripReroute(d: Data, st: Data) -> Int {
+    oid = st.get("oid");
+    tbl = st.get("tbl");
+    t0 = Host.ticks();
+    cap = 150.0;
+    if (not empty(st.get("opts").get("rrSecs"))) { cap = st.get("opts").get("rrSecs"); }
+    cap = (cap * 1000.0);
+    Zones.fillAll(d);
+    Sync.afterBoard(d);
+    Drc.buildObs(d, oid, tbl);
+    cur = Rats.compute(d).length();
+    open0 = cur;
+    if (cur == 0) { return 0; }
+    hist = [];
+    k = 0;
+    while (k < d.get("nets").length()) { hist.add(0.0); k++; }
+    got = 0;
+    tried = 0;
+    rounds = 0;
+    going = true;
+    while (going and ((rounds < 4) and (cur > 0))) {
+        g = 0;
+        for r in Rats.compute(d) {
+            if ((Host.ticks() - t0) > cap) { going = false; }
+            c = AutoRoute.mkConn(d, tbl, r);
+            key = J([c.get("net"), "|", c.get("pa"), "|", c.get("pb")]);
+            before = openKeys(d);
+            if (going and before.has(key)) {
+                Drc.buildObs(d, oid, tbl);
+                sr = AutoRoute.natArgs(d, st, c, true, hist, 14.0, 1.0);
+                if (empty(sr.get("segs"))) { sr = AutoRoute.natArgs(d, st, c, true, hist, 30.0, 1.3); }
+                tags = [];
+                if (not empty(sr.get("segs"))) {
+                    for b in sr.get("blockers") { if ((b.get(0) != c.get("ni")) and (not AutoRoute.isFixed(st, d, b.get(0)))) { tags.add(b.get(1)); } }
+                }
+                if (tags.length() > 0) {
+                    tried++;
+                    st.set("who", "rip-reroute");
+                    snap = AutoRoute.snapshot(d);
+                    AutoRoute.ripCopper(d, tags, AutoRoute.fixedOf(st));
+                    Sync.afterBoard(d);
+                    Drc.buildObs(d, oid, tbl);
+                    ok = AutoRoute.routeOne(d, st, c);
+                    now = (cur + 1);
+                    if (ok) {
+                        rerouteRipped(d, st, before, hist, [c.get("ni")]);
+                        Zones.fillAll(d);
+                        Sync.afterBoard(d);
+                        now = Rats.compute(d).length();
+                    }
+                    if (not empty(Sys.env("EEDA_TOPO_DBG"))) {
+                        bn = [];
+                        for b in sr.get("blockers") { nb = Net.netName(d, b.get(0)); if (not AutoRoute.hasName(bn, nb)) { bn.add(nb); } }
+                        Console.println(J(["DBG rip-reroute ", key, " rip ", tags.length(), " items of ", Json.encode(bn), " routed ", ok, " open ", now, " (was ", cur, ")"]));
+                    }
+                    if (now < cur) {
+                        cur = now;
+                        g++;
+                        got++;
+                    } else {
+                        for b in sr.get("blockers") { if (b.get(0) < hist.length()) { hist.set(b.get(0), (hist.get(b.get(0)) + 2.0)); } }
+                        AutoRoute.restore(d, snap);
+                        Zones.fillAll(d);
+                        Sync.afterBoard(d);
+                    }
+                    Drc.buildObs(d, oid, tbl);
+                }
+            }
+        }
+        if (g == 0) { going = false; }
+        rounds++;
+    }
+    st.get("log").add(J(["rip-up and reroute: ", open0, " open before, ", tried, " tried, ", got, " kept, ", cur, " open after, ", Mx.fmt(((Host.ticks() - t0) / 1000.0), 1), " s"]));
+    return got;
 }
 
 
@@ -1615,6 +1771,7 @@ fn solve(d: Data, u: Data, scope: Data, opts: Data) -> Data {
         lg = st.get("log");
         o2 = preset(AutoRoute.scopeOpts(scope, opts));
         o2.set("portfolio", false);
+        o2.set("noRipReroute", true);
         st = init(d, u, o2);
         while (step(d, st, 400.0) < 1.0) { }
         lg.add("second pass:");

@@ -18,7 +18,9 @@ fn main() {
     if (ctx.get("done") == true) { return 0.0; }
     opts = {"order": "short", "drcLog": false, "negIters": 30, "negMs": 1500};
     if (Score.flag(a, "--classic")) { opts.set("classic", true); }
-    pf = Score.toI(Score.arg(a, "--portfolio", "2"), 2);
+    pfs = Score.arg(a, "--portfolio", "2");
+    pf = Score.toI(pfs, 2);
+    if (pfs == "0") { pf = 0; }   // toI("0") gives the default: an unwrapped 0 reads as absent
     if (pf > 0) { opts.set("portfolio", true); opts.set("pfMax", pf); } else { opts.set("portfolio", false); }
     eo = Sys.env("EEDA_TOPO_OPTS");
     if (not empty(eo)) { ej = Json.decode(eo); for key in ej.keys() { opts.set(key, ej.get(key)); } }
